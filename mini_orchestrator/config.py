@@ -11,7 +11,31 @@ import sys
 import tempfile
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+_VALID_MODES = ("manual", "ask", "auto", "off")
+
+
+def _parse_mode(val: Any, default: str = "manual") -> str:
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in _VALID_MODES:
+            return low
+    return default
+
+
+def _parse_thinking_pref(val: Any, default: Union[str, bool] = "auto") -> Union[str, bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        if low == "auto":
+            return "auto"
+    return default
 
 
 def _env_first_with_name(*names: str) -> Tuple[str, str]:
@@ -351,10 +375,20 @@ class Config:
     auto_discover: bool = True
     credential_source: str = "env"
     user_id: str = ""
+    mode: str = "manual"
+    default_thinking: Union[str, bool] = "auto"
+    prefs_path: str = ""
     debug: bool = False
 
     @classmethod
     def from_env(cls, home_dir: Optional[str] = None) -> "Config":
+        eff_home = home_dir if home_dir is not None else os.path.expanduser("~")
+        prefs_path = _env_first(
+            "MINI_ORCH_PREFS_PATH",
+            default=os.path.join(eff_home, ".mini_orchestrator.json"),
+        )
+        prefs_data = _read_json_file(prefs_path) or {}
+
         session_dir = _env_first(
             "MINI_ORCH_SESSION_DIR",
             default=os.path.join(tempfile.gettempdir(), "mini_orchestrator_sessions"),
@@ -374,16 +408,27 @@ class Config:
             "ANTHROPIC_API_KEY",
         )
 
-        model, model_env = _env_first_with_name("MINI_ORCH_MODEL", "WORKER_MODEL")
-        if not model:
-            model = "qwen-worker"
+        # Persisted user preferences take priority over env defaults for model/mode/thinking
+        pref_model = str(prefs_data.get("model") or "").strip()
+        env_model, model_env = _env_first_with_name("MINI_ORCH_MODEL", "WORKER_MODEL")
+        model = pref_model or env_model or "qwen-worker"
+
+        raw_pref_mode = prefs_data.get("mode")
+        if isinstance(raw_pref_mode, str) and raw_pref_mode.strip().lower() in _VALID_MODES:
+            mode = raw_pref_mode.strip().lower()
+        else:
+            mode = _parse_mode(os.environ.get("MINI_ORCH_MODE", ""), default="manual")
+
+        if "thinking" in prefs_data:
+            default_thinking = _parse_thinking_pref(prefs_data.get("thinking"), default="auto")
+        else:
+            default_thinking = _parse_thinking_pref(os.environ.get("MINI_ORCH_THINKING", ""), default="auto")
 
         sources: List[str] = []
         if url_env or key_env:
             sources.append("env")
 
         if auto_discover and (not base_url or not api_key):
-            eff_home = home_dir if home_dir is not None else os.path.expanduser("~")
             candidates = _scan_harness_candidates(eff_home, use_appdata=(home_dir is None))
 
             if not base_url and not api_key:
@@ -393,7 +438,7 @@ class Config:
                 if chosen is not None:
                     base_url = chosen[1]
                     api_key = chosen[2]
-                    if not model_env and chosen[3]:
+                    if not pref_model and not model_env and chosen[3]:
                         model = chosen[3]
                     sources.append(chosen[0])
             elif base_url and not api_key:
@@ -411,7 +456,7 @@ class Config:
                 chosen = next((c for c in candidates if c[1]), None)
                 if chosen is not None:
                     base_url = chosen[1]
-                    if not model_env and chosen[3]:
+                    if not pref_model and not model_env and chosen[3]:
                         model = chosen[3]
                     sources.append(chosen[0])
 
@@ -442,6 +487,9 @@ class Config:
             auto_discover=auto_discover,
             credential_source=credential_source,
             user_id=_resolve_user_id(),
+            mode=mode,
+            default_thinking=default_thinking,
+            prefs_path=prefs_path,
             debug=_parse_bool(os.environ.get("MINI_ORCH_DEBUG", ""), False),
         )
 
@@ -475,3 +523,48 @@ class Config:
     def log_debug(self, msg: str) -> None:
         if self.debug:
             print("[MiniOrchestrator] %s" % msg, file=sys.stderr, flush=True)
+
+
+def save_user_prefs(
+    config: Config,
+    model: Optional[str] = None,
+    mode: Optional[str] = None,
+    thinking: Any = None,
+) -> Dict[str, Any]:
+    """Persist user worker preferences (model, mode, thinking) without touching API keys."""
+    path = config.prefs_path or os.path.join(os.path.expanduser("~"), ".mini_orchestrator.json")
+    existing = _read_json_file(path)
+    if existing is None:
+        if os.path.isfile(path):
+            raise ValueError("Existing preferences file is not valid JSON: %s" % path)
+        data: Dict[str, Any] = {}
+    else:
+        data = existing
+
+    if model is not None:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("'model' must be a non-empty string.")
+        data["model"] = model.strip()
+
+    if mode is not None:
+        if not isinstance(mode, str) or mode.strip().lower() not in _VALID_MODES:
+            raise ValueError("Invalid mode %r; expected one of %s." % (mode, _VALID_MODES))
+        data["mode"] = mode.strip().lower()
+
+    if thinking is not None:
+        if isinstance(thinking, bool):
+            data["thinking"] = thinking
+        elif isinstance(thinking, str) and thinking.strip().lower() in ("auto", "true", "false"):
+            low = thinking.strip().lower()
+            data["thinking"] = "auto" if low == "auto" else (low == "true")
+        else:
+            raise ValueError("Invalid thinking %r; expected 'auto', true, or false." % thinking)
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    os.replace(tmp, path)
+    return data

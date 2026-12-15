@@ -43,6 +43,7 @@ class WorkerSession:
     worker_id: str
     cwd: str
     goal: str
+    model: str = ""
     target_files: List[str] = field(default_factory=list)
     constraints: str = ""
     verify_cmd: str = ""
@@ -57,6 +58,7 @@ class WorkerSession:
             "worker_id": self.worker_id,
             "cwd": self.cwd,
             "goal": self.goal,
+            "model": self.model,
             "target_files": self.target_files,
             "constraints": self.constraints,
             "verify_cmd": self.verify_cmd,
@@ -73,6 +75,7 @@ class WorkerSession:
             worker_id=str(data["worker_id"]),
             cwd=str(data["cwd"]),
             goal=str(data.get("goal") or ""),
+            model=str(data.get("model") or ""),
             target_files=list(data.get("target_files") or []),
             constraints=str(data.get("constraints") or ""),
             verify_cmd=str(data.get("verify_cmd") or ""),
@@ -250,7 +253,13 @@ def _run_loop(
             final_blocker = "Worker wall-clock timeout (%.1fs) exceeded before step %d." % (config.timeout_sec, step)
             break
 
-        _emit_progress(progress_cb, step, eff_max_steps, "Step %d/%d: querying worker model (%s)" % (step, eff_max_steps, config.model))
+        eff_worker_model = session.model.strip() if session.model.strip() else config.model
+        _emit_progress(
+            progress_cb,
+            step,
+            eff_max_steps,
+            "Step %d/%d: querying worker model (%s)" % (step, eff_max_steps, eff_worker_model),
+        )
 
         try:
             resp = client.chat(
@@ -259,6 +268,7 @@ def _run_loop(
                 worker_id=session.worker_id,
                 thinking_override=session.thinking,
                 timeout_sec=min(config.http_timeout_sec, remaining),
+                model_override=eff_worker_model,
             )
         except LLMError as exc:
             final_status = "blocked"
@@ -520,6 +530,7 @@ def _run_loop(
 
     return {
         "worker_id": session.worker_id,
+        "worker_model": session.model.strip() if session.model.strip() else config.model,
         "status": final_status,
         "steps_used": steps_used,
         "elapsed_sec": round(time.monotonic() - t_start, 2),
@@ -546,8 +557,35 @@ def dispatch_worker(
     sandbox: str = "workspace-write",
     max_steps: Optional[int] = None,
     thinking: Any = "auto",
+    model: Optional[str] = None,
+    user_approved: bool = False,
     progress_cb: ProgressCallback = None,
 ) -> Dict[str, Any]:
+    eff_model = model.strip() if isinstance(model, str) and model.strip() else config.model
+
+    if config.mode == "off":
+        return {
+            "status": "disabled",
+            "mode": "off",
+            "worker_model": eff_model,
+            "message": (
+                "MiniOrchestrator is currently OFF. Do not dispatch; ask the user or enable via "
+                "configure_worker(action='set', mode='manual'|'ask'|'auto')."
+            ),
+        }
+
+    if config.mode in ("manual", "ask") and not bool(user_approved):
+        return {
+            "status": "needs_user_approval",
+            "mode": config.mode,
+            "worker_model": eff_model,
+            "message": (
+                "User approval is required in '%s' mode before dispatching worker model '%s'. "
+                "Confirm with the user (or wait for an explicit delegation request) and re-call with user_approved=true."
+                % (config.mode, eff_model)
+            ),
+        }
+
     if not goal or not isinstance(goal, str) or not goal.strip():
         raise ValueError("'goal' must be a non-empty string.")
     eff_cwd = cwd.strip() if isinstance(cwd, str) and cwd.strip() else (config.default_workspace or os.getcwd())
@@ -557,6 +595,8 @@ def dispatch_worker(
     clean_targets = [str(x).strip() for x in (target_files or []) if str(x).strip()]
     eff_sandbox = sandbox if sandbox in ("workspace-write", "read-only") else "workspace-write"
     eff_thinking = _parse_thinking_arg(thinking)
+    if eff_thinking == "auto":
+        eff_thinking = config.default_thinking
     eff_max_steps = config.max_steps if max_steps is None else int(max_steps)
 
     worker_id = "w_" + uuid.uuid4().hex[:12]
@@ -566,6 +606,7 @@ def dispatch_worker(
         worker_id=worker_id,
         cwd=os.path.realpath(os.path.abspath(eff_cwd)),
         goal=goal.strip(),
+        model=eff_model,
         target_files=clean_targets,
         constraints=(constraints or "").strip(),
         verify_cmd=(verify_cmd or "").strip(),
@@ -588,6 +629,13 @@ def continue_worker(
     max_steps: int = 8,
     progress_cb: ProgressCallback = None,
 ) -> Dict[str, Any]:
+    if config.mode == "off":
+        return {
+            "status": "disabled",
+            "mode": "off",
+            "worker_id": worker_id,
+            "message": "MiniOrchestrator is currently OFF.",
+        }
     if not feedback or not isinstance(feedback, str) or not feedback.strip():
         raise ValueError("'feedback' must be a non-empty string.")
     session = load_session(config, worker_id)

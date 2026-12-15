@@ -40,13 +40,16 @@ class TestMCPProtocol(unittest.TestCase):
                 return _tool_resp("write_file", {"path": "hello.txt", "content": "world\n"}, "w1")
             return _tool_resp("finish", {"status": "done", "summary": "Created hello.txt"}, "w2")
 
-        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as sess_dir:
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as sess_dir, tempfile.TemporaryDirectory() as prefs_dir:
+            prefs_path = os.path.join(prefs_dir, ".mini_orchestrator.json")
             with MockLiteLLMServer(responder) as srv:
                 env = os.environ.copy()
                 env["MINI_ORCH_BASE_URL"] = srv.base_url
                 env["MINI_ORCH_API_KEY"] = "sk-mcp-test"
                 env["MINI_ORCH_MODEL"] = "qwen-worker"
                 env["MINI_ORCH_SESSION_DIR"] = sess_dir
+                env["MINI_ORCH_PREFS_PATH"] = prefs_path
+                env.pop("MINI_ORCH_MODE", None)
 
                 proc = subprocess.Popen(
                     [sys.executable, _LAUNCHER],
@@ -83,9 +86,58 @@ class TestMCPProtocol(unittest.TestCase):
                     _send(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
                     list_resp = _read_msg(proc)
                     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-                    self.assertEqual(tool_names, ["dispatch_worker", "continue_worker"])
+                    self.assertEqual(tool_names, ["configure_worker", "dispatch_worker", "continue_worker"])
 
-                    # 5. tools/call with progressToken
+                    # 4b. Default mode is 'manual' -> dispatch without user_approved returns needs_user_approval
+                    _send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 31,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "dispatch_worker",
+                                "arguments": {"goal": "Write hello.txt", "cwd": ws},
+                            },
+                        },
+                    )
+                    gate_resp = _read_msg(proc)
+                    gate_data = json.loads(gate_resp["result"]["content"][0]["text"])
+                    self.assertEqual(gate_data["status"], "needs_user_approval")
+                    self.assertEqual(gate_data["mode"], "manual")
+
+                    # 4c. configure_worker list_models & set model + mode='auto' live without restart
+                    _send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 32,
+                            "method": "tools/call",
+                            "params": {"name": "configure_worker", "arguments": {"action": "list_models"}},
+                        },
+                    )
+                    models_resp = json.loads(_read_msg(proc)["result"]["content"][0]["text"])
+                    self.assertTrue(models_resp["ok"])
+                    self.assertIn("qwen-worker", models_resp["recommended_workers"])
+
+                    _send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 33,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "configure_worker",
+                                "arguments": {"action": "set", "model": "Qwen4-35B-A3B", "mode": "auto"},
+                            },
+                        },
+                    )
+                    set_resp = json.loads(_read_msg(proc)["result"]["content"][0]["text"])
+                    self.assertTrue(set_resp["updated"])
+                    self.assertEqual(set_resp["worker_model"], "Qwen4-35B-A3B")
+                    self.assertEqual(set_resp["mode"], "auto")
+
+                    # 5. tools/call with progressToken (auto mode now allows dispatch & uses new model)
                     _send(
                         proc,
                         {
@@ -114,6 +166,7 @@ class TestMCPProtocol(unittest.TestCase):
                     self.assertFalse(final["result"]["isError"])
                     report = json.loads(final["result"]["content"][0]["text"])
                     self.assertEqual(report["status"], "done")
+                    self.assertEqual(report["worker_model"], "Qwen4-35B-A3B")
                     self.assertEqual(report["changed_files"], ["hello.txt"])
 
                     # 6. Unknown tool returns isError=True without crashing server

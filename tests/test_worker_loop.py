@@ -101,7 +101,7 @@ def _tool_resp(
 
 
 class TestWorkerLoop(unittest.TestCase):
-    def _make_config(self, base_url: str, session_dir: str) -> Config:
+    def _make_config(self, base_url: str, session_dir: str, mode: str = "auto") -> Config:
         return Config(
             base_url=base_url,
             api_key="sk-test-key",
@@ -113,6 +113,7 @@ class TestWorkerLoop(unittest.TestCase):
             extra_body={"chat_template_kwargs": {"enable_thinking": True}},
             session_dir=session_dir,
             user_id="bob@example.com",
+            mode=mode,
         )
 
     def test_happy_path_and_continue_worker_sticky_session(self) -> None:
@@ -274,6 +275,51 @@ class TestWorkerLoop(unittest.TestCase):
                 self.assertEqual(rep["status"], "blocked")
                 self.assertIn("Repeated identical tool call", rep["blocker"])
                 self.assertEqual(rep["steps_used"], 2)
+
+
+    def test_trigger_gates_and_per_call_model_override(self) -> None:
+        def responder(idx: int, body: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
+            if idx == 0:
+                return _tool_resp("edit_file", {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2"}, "e1")
+            return _tool_resp("finish", {"status": "done", "summary": "Updated a.py"}, "f1")
+
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as sess_dir:
+            with open(os.path.join(ws, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+
+            with MockLiteLLMServer(responder) as srv:
+                # 1. manual & ask modes block dispatch without user_approved=True (0 HTTP requests)
+                for gated_mode in ("manual", "ask"):
+                    cfg_gated = self._make_config(srv.base_url, sess_dir, mode=gated_mode)
+                    res = dispatch_worker(config=cfg_gated, goal="Edit a.py", cwd=ws, user_approved=False)
+                    self.assertEqual(res["status"], "needs_user_approval")
+                    self.assertEqual(res["mode"], gated_mode)
+                    self.assertEqual(len(srv.requests), 0)
+
+                # 2. off mode blocks even when user_approved=True
+                cfg_off = self._make_config(srv.base_url, sess_dir, mode="off")
+                res_off = dispatch_worker(config=cfg_off, goal="Edit a.py", cwd=ws, user_approved=True)
+                self.assertEqual(res_off["status"], "disabled")
+                self.assertEqual(len(srv.requests), 0)
+
+                # 3. manual mode with user_approved=True + per-call model override succeeds and pins model
+                cfg_manual = self._make_config(srv.base_url, sess_dir, mode="manual")
+                res_ok = dispatch_worker(
+                    config=cfg_manual,
+                    goal="Edit a.py",
+                    target_files=["a.py"],
+                    cwd=ws,
+                    model="custom-qwen-35b",
+                    user_approved=True,
+                )
+                self.assertEqual(res_ok["status"], "done")
+                self.assertEqual(res_ok["worker_model"], "custom-qwen-35b")
+                self.assertEqual(srv.requests[0]["body"]["model"], "custom-qwen-35b")
+
+                # continue_worker preserves the pinned model even when config.model is different
+                cont = continue_worker(config=cfg_manual, worker_id=res_ok["worker_id"], feedback="Verify again")
+                self.assertEqual(cont["worker_model"], "custom-qwen-35b")
+                self.assertEqual(srv.requests[-1]["body"]["model"], "custom-qwen-35b")
 
 
 if __name__ == "__main__":

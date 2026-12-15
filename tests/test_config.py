@@ -14,7 +14,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from mini_orchestrator.config import Config, _strip_jsonc  # noqa: E402
+from mini_orchestrator.config import Config, _strip_jsonc, save_user_prefs  # noqa: E402
 
 _CRED_ENV_KEYS = (
     "MINI_ORCH_BASE_URL",
@@ -28,6 +28,9 @@ _CRED_ENV_KEYS = (
     "ANTHROPIC_API_KEY",
     "MINI_ORCH_MODEL",
     "WORKER_MODEL",
+    "MINI_ORCH_MODE",
+    "MINI_ORCH_THINKING",
+    "MINI_ORCH_PREFS_PATH",
     "MINI_ORCH_AUTO_DISCOVER",
     "MINI_ORCH_USER",
 )
@@ -190,6 +193,31 @@ class TestConfigAutoDiscover(unittest.TestCase):
         self.assertEqual(cfg_empty.masked_api_key(), "<empty>")
         cfg_short = Config(api_key="shortkey")
         self.assertEqual(cfg_short.masked_api_key(), "***")
+
+    def test_save_user_prefs_priority_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home:
+            prefs_file = os.path.join(fake_home, ".mini_orchestrator.json")
+            with open(prefs_file, "w", encoding="utf-8") as fh:
+                json.dump({"base_url": "http://saved:4000/v1", "api_key": "sk-saved-12345"}, fh)
+
+            with _clean_env({"MINI_ORCH_MODEL": "env-default-model", "MINI_ORCH_MODE": "ask"}):
+                cfg = Config.from_env(home_dir=fake_home)
+                self.assertEqual(cfg.mode, "ask")
+                self.assertEqual(cfg.model, "env-default-model")
+
+                save_user_prefs(cfg, model="Qwen4-35B-A3B", mode="auto", thinking=False)
+                reloaded = Config.from_env(home_dir=fake_home)
+                # Saved prefs override env defaults while keeping existing base_url/api_key intact
+                self.assertEqual(reloaded.model, "Qwen4-35B-A3B")
+                self.assertEqual(reloaded.mode, "auto")
+                self.assertIs(reloaded.default_thinking, False)
+                self.assertEqual(reloaded.base_url, "http://saved:4000/v1")
+                self.assertEqual(reloaded.api_key, "sk-saved-12345")
+
+                with self.assertRaises(ValueError):
+                    save_user_prefs(cfg, mode="bogus")
+                with self.assertRaises(ValueError):
+                    save_user_prefs(cfg, model="   ")
 
 
 if __name__ == "__main__":

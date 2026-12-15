@@ -112,10 +112,12 @@ class LLMClient:
         worker_id: str,
         thinking_override: Union[str, bool] = "auto",
         timeout_sec: Optional[float] = None,
+        model_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         self.config.validate_for_call()
+        eff_model = model_override.strip() if isinstance(model_override, str) and model_override.strip() else self.config.model
         payload: Dict[str, Any] = {
-            "model": self.config.model,
+            "model": eff_model,
             "messages": messages,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
@@ -228,3 +230,38 @@ class LLMClient:
             "models_probe": models_probe,
             "chat_probe": chat_probe,
         }
+
+    def list_models(self, timeout_sec: float = 10.0) -> Dict[str, Any]:
+        try:
+            self.config.validate_for_call()
+            headers = self._build_headers("w_list_models")
+            mdata = self._request_json(
+                self.config.models_url(),
+                "GET",
+                headers,
+                None,
+                min(self.config.http_timeout_sec, timeout_sec),
+            )
+            ids = sorted(
+                {
+                    str(item.get("id")).strip()
+                    for item in (mdata.get("data") or [])
+                    if isinstance(item, dict) and item.get("id")
+                }
+            )
+            worker_hints = ("qwen", "flash", "mini", "haiku", "coder", "worker", "small", "lite")
+            recommended = [m for m in ids if any(k in m.lower() for k in worker_hints)]
+            return {
+                "ok": True,
+                "current_model": self.config.model,
+                "models": ids,
+                "recommended_workers": recommended,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "current_model": self.config.model,
+                "models": [],
+                "recommended_workers": [],
+                "error": str(exc),
+            }

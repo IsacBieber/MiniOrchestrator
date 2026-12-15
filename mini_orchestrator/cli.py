@@ -17,9 +17,11 @@ def _run_check(config: Config) -> int:
     print("MiniOrchestrator v%s connectivity check" % __version__)
     print("  base_url: %s" % (config.base_url or "<MISSING>"))
     print("  model:    %s" % config.model)
+    print("  mode:     %s" % config.mode)
     print("  api_key:  %s" % config.masked_api_key())
     print("  source:   %s" % config.credential_source)
     print("  user:     %s" % (config.user_id or "<none>"))
+    print("  prefs:    %s" % config.prefs_path)
 
     try:
         config.validate_for_call()

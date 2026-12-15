@@ -7,7 +7,8 @@ import sys
 from typing import Any, BinaryIO, Dict, List, Optional
 
 from mini_orchestrator import __version__
-from mini_orchestrator.config import Config
+from mini_orchestrator.config import Config, save_user_prefs
+from mini_orchestrator.llm_client import LLMClient
 from mini_orchestrator.worker import continue_worker, dispatch_worker
 
 _SUPPORTED_PROTOCOL_VERSIONS = {
@@ -20,11 +21,45 @@ _DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
+        "name": "configure_worker",
+        "description": (
+            "Inspect available worker models on the LiteLLM gateway, view current status, or change and "
+            "persist the default worker execution model, trigger mode ('manual', 'ask', 'auto', 'off'), "
+            "and thinking setting. Note: the planning Brain model is always the model active in the user's "
+            "current Harness window."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "list_models", "set"],
+                    "description": "'status' shows current settings; 'list_models' queries /v1/models; 'set' persists model/mode/thinking.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Worker model ID to set as default (for action='set').",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["manual", "ask", "auto", "off"],
+                    "description": "Trigger gate mode (for action='set'). Default is 'manual' to avoid unexpected triggers.",
+                },
+                "thinking": {
+                    "type": ["string", "boolean"],
+                    "description": "Default worker thinking mode: 'auto', true, or false (for action='set').",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "dispatch_worker",
         "description": (
             "Dispatch a scoped coding or verification Work Order to the fast local worker model "
-            "(e.g., Qwen4-35B via LiteLLM). Runs a bounded synchronous edit-test-fix loop in cwd "
-            "and returns a compact report with changed_files, verify_result, and isolated diff."
+            "(e.g., Qwen4-35B via LiteLLM). Enforces trigger mode: in 'manual' (default) or 'ask' mode, "
+            "never call without explicit user approval (user_approved=true). Returns a compact report with "
+            "changed_files, verify_result, and isolated diff."
         ),
         "inputSchema": {
             "type": "object",
@@ -66,6 +101,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": ["string", "boolean"],
                     "description": "Thinking mode override: 'auto' (default), true, or false.",
                 },
+                "model": {
+                    "type": "string",
+                    "description": "Optional per-task worker model override (e.g., 'Qwen4-35B-A3B').",
+                },
+                "user_approved": {
+                    "type": "boolean",
+                    "description": (
+                        "Required true in 'manual' or 'ask' mode confirming the user asked for or approved "
+                        "worker execution."
+                    ),
+                },
             },
             "required": ["goal"],
         },
@@ -74,7 +120,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         "name": "continue_worker",
         "description": (
             "Continue an existing worker session by worker_id with focused review feedback. "
-            "Preserves conversation history and X-Litellm-Session-Id sticky routing for prefix cache reuse."
+            "Preserves conversation history, pinned worker_model, and X-Litellm-Session-Id sticky routing."
         ),
         "inputSchema": {
             "type": "object",
@@ -114,6 +160,19 @@ def _negotiate_protocol_version(client_version: Any) -> str:
     return _DEFAULT_PROTOCOL_VERSION
 
 
+def _status_payload(cfg: Config) -> Dict[str, Any]:
+    return {
+        "mode": cfg.mode,
+        "worker_model": cfg.model,
+        "default_thinking": cfg.default_thinking,
+        "base_url": cfg.base_url,
+        "api_key_masked": cfg.masked_api_key(),
+        "credential_source": cfg.credential_source,
+        "user": cfg.user_id,
+        "prefs_path": cfg.prefs_path,
+    }
+
+
 class MCPServer:
     """Line-delimited UTF-8 JSON-RPC 2.0 MCP server over stdio."""
 
@@ -122,10 +181,17 @@ class MCPServer:
         config: Config,
         stdin_stream: Optional[BinaryIO] = None,
         stdout_stream: Optional[BinaryIO] = None,
+        reload_from_env: bool = True,
     ) -> None:
         self.config = config
+        self._reload_from_env = reload_from_env
         self._in: BinaryIO = stdin_stream if stdin_stream is not None else sys.stdin.buffer
         self._out: BinaryIO = stdout_stream if stdout_stream is not None else sys.stdout.buffer
+
+    def _effective_config(self) -> Config:
+        if self._reload_from_env:
+            self.config = Config.from_env()
+        return self.config
 
     def _write_message(self, payload: Dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -160,6 +226,27 @@ class MCPServer:
             }
         )
 
+    def _handle_configure(self, cfg: Config, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(arguments.get("action") or "status").strip().lower()
+        if action == "status":
+            return _status_payload(cfg)
+        if action == "list_models":
+            res = LLMClient(cfg).list_models()
+            res["mode"] = cfg.mode
+            return res
+        if action == "set":
+            model_arg = arguments.get("model")
+            mode_arg = arguments.get("mode")
+            thinking_arg = arguments.get("thinking")
+            if model_arg is None and mode_arg is None and thinking_arg is None:
+                raise ValueError("For action='set', specify at least one of 'model', 'mode', or 'thinking'.")
+            save_user_prefs(cfg, model=model_arg, mode=mode_arg, thinking=thinking_arg)
+            updated = self._effective_config()
+            payload = _status_payload(updated)
+            payload["updated"] = True
+            return payload
+        raise ValueError("Unknown configure_worker action %r; expected 'status', 'list_models', or 'set'." % action)
+
     def _handle_tools_call(self, req_id: Any, params: Dict[str, Any]) -> None:
         name = params.get("name")
         arguments = params.get("arguments")
@@ -181,10 +268,13 @@ class MCPServer:
         def _progress_cb(step: int, total: int, msg: str) -> None:
             self._send_progress(progress_token, step, total, msg)
 
+        cfg = self._effective_config()
         try:
-            if name == "dispatch_worker":
+            if name == "configure_worker":
+                report = self._handle_configure(cfg, arguments)
+            elif name == "dispatch_worker":
                 report = dispatch_worker(
-                    config=self.config,
+                    config=cfg,
                     goal=arguments.get("goal", ""),
                     target_files=arguments.get("target_files"),
                     constraints=arguments.get("constraints", ""),
@@ -193,11 +283,13 @@ class MCPServer:
                     sandbox=arguments.get("sandbox", "workspace-write"),
                     max_steps=arguments.get("max_steps"),
                     thinking=arguments.get("thinking", "auto"),
+                    model=arguments.get("model"),
+                    user_approved=bool(arguments.get("user_approved", False)),
                     progress_cb=_progress_cb if progress_token is not None else None,
                 )
             elif name == "continue_worker":
                 report = continue_worker(
-                    config=self.config,
+                    config=cfg,
                     worker_id=arguments.get("worker_id", ""),
                     feedback=arguments.get("feedback", ""),
                     verify_cmd=arguments.get("verify_cmd"),
@@ -223,7 +315,7 @@ class MCPServer:
                 },
             )
         except Exception as exc:
-            self.config.log_debug("tools/call '%s' error: %s" % (name, exc))
+            cfg.log_debug("tools/call '%s' error: %s" % (name, exc))
             self._send_result(
                 req_id,
                 {
@@ -239,7 +331,6 @@ class MCPServer:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         if not has_id:
-            # JSON-RPC notifications must never receive a response.
             return
 
         if method == "initialize":
