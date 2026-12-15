@@ -1,0 +1,39 @@
+# Reference LiteLLM Proxy config for MiniOrchestrator
+# Brain on H20 (DeepSeek-V4.1-Flash) + Worker pool on A100 (Qwen4-35B replicas)
+
+model_list:
+  # Brain model used directly by developer Harnesses
+  - model_name: deepseek-brain
+    litellm_params:
+      model: openai/deepseek-v4.1-flash
+      api_base: http://H20_HOST:8000/v1
+      api_key: "EMPTY"
+
+  # Worker pool on A100 (multiple replicas behind LiteLLM or behind vLLM/SGLang Router)
+  - model_name: qwen-worker
+    litellm_params:
+      model: openai/Qwen4-35B-A3B
+      api_base: http://A100_HOST:8001/v1
+      api_key: "EMPTY"
+
+  - model_name: qwen-worker
+    litellm_params:
+      model: openai/Qwen4-35B-A3B
+      api_base: http://A100_HOST:8002/v1
+      api_key: "EMPTY"
+
+router_settings:
+  routing_strategy: least-busy
+  # Enable Redis so LiteLLM Session Affinity pins X-Litellm-Session-Id (worker_id)
+  # to the same A100 replica across multi-step tool loops and continue_worker calls.
+  redis_host: os.environ/REDIS_HOST
+  redis_port: 6379
+  redis_password: os.environ/REDIS_PASSWORD
+
+# Tip:
+# 1. Start A100 vLLM/SGLang replicas with Prefix Caching enabled (--enable-prefix-caching
+#    on vLLM, default RadixAttention on SGLang) and appropriate tool/reasoning parsers.
+# 2. Alternatively, point a single `qwen-worker` entry at an SGLang Router / vLLM Router
+#    for cache-aware consistent hashing without Redis.
+# 3. Manage per-developer Virtual Keys in LiteLLM with tighter RPM/TPM on `deepseek-brain`
+#    and higher concurrency on `qwen-worker`.
