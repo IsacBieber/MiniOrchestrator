@@ -1,15 +1,18 @@
-# Reference LiteLLM Proxy config for MiniOrchestrator
-# Brain on H20 (DeepSeek-V4.1-Flash) + Worker pool on A100 (Qwen4-35B replicas)
+# LiteLLM Proxy config with MiniOrchestrator CustomLLM plugin
+#
+# 1. Put the `mini_orchestrator/` folder next to this config.yaml
+#    (or `pip install -e .` into your LiteLLM Proxy Python environment).
+# 2. Start LiteLLM: `litellm --config litellm_config.yaml --port 4000`
 
 model_list:
-  # Brain model used directly by developer Harnesses
+  # Brain model on H20 (direct single-model usage & Planner role)
   - model_name: deepseek-brain
     litellm_params:
       model: openai/deepseek-v4.1-flash
       api_base: http://H20_HOST:8000/v1
       api_key: "EMPTY"
 
-  # Worker pool on A100 (multiple replicas behind LiteLLM or behind vLLM/SGLang Router)
+  # Fast Worker pool on A100 (direct single-model usage & Executor role)
   - model_name: qwen-worker
     litellm_params:
       model: openai/Qwen4-35B-A3B
@@ -22,18 +25,27 @@ model_list:
       api_base: http://A100_HOST:8002/v1
       api_key: "EMPTY"
 
+  # Explicit Orchestrator model: users pick `orchestrator` in their Harness
+  # to run DeepSeek (Planner) + Qwen4-35B (Executor) two-phase loop.
+  - model_name: orchestrator
+    litellm_params:
+      model: mini_orchestrator/deepseek-brain+qwen-worker
+
+  # Optional wildcard route: lets users freely combine any pair in LiteLLM,
+  # e.g. `orch/deepseek-brain+qwen-worker`
+  - model_name: "orch/*"
+    litellm_params:
+      model: "mini_orchestrator/*"
+
+litellm_settings:
+  custom_provider_map:
+    - provider: mini_orchestrator
+      custom_handler: mini_orchestrator.provider.handler
+
 router_settings:
   routing_strategy: least-busy
-  # Enable Redis so LiteLLM Session Affinity pins X-Litellm-Session-Id (worker_id)
-  # to the same A100 replica across multi-step tool loops and continue_worker calls.
+  # Recommended: enable Redis so Session Affinity pins `X-Litellm-Session-Id`
+  # (`orch_<sid>_exec`) to the same A100 replica to maximize Prefix Cache hits.
   redis_host: os.environ/REDIS_HOST
   redis_port: 6379
   redis_password: os.environ/REDIS_PASSWORD
-
-# Tip:
-# 1. Start A100 vLLM/SGLang replicas with Prefix Caching enabled (--enable-prefix-caching
-#    on vLLM, default RadixAttention on SGLang) and appropriate tool/reasoning parsers.
-# 2. Alternatively, point a single `qwen-worker` entry at an SGLang Router / vLLM Router
-#    for cache-aware consistent hashing without Redis.
-# 3. Manage per-developer Virtual Keys in LiteLLM with tighter RPM/TPM on `deepseek-brain`
-#    and higher concurrency on `qwen-worker`.

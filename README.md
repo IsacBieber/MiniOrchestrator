@@ -1,65 +1,112 @@
 # MiniOrchestrator
 
-纯 Python 3.8+ 标准库（**零第三方依赖**）的 **MCP Server + Agent Skill**：当前窗口用强模型（规划大脑）做设计、审 diff，把高频「改代码 → 跑测试 → 修报错」闭环卸载给可选的快模型（执行 Worker，如 A100 上的 Qwen4-35B）。
+一个轻量级的 **LiteLLM `CustomLLM` 插件**。**不新起服务、不加端口、开发者本机零安装**——直接在你们现有的 LiteLLM Proxy 里多暴露一个编排模型（如 `orchestrator` 或 `orch/<大脑>+<小模型>`）。
+
+* 选普通模型（如 `deepseek-brain` / `qwen-worker`）→ **原样直通**，绝不会莫名其妙触发编排；
+* 显式选编排模型（如 `orchestrator`）→ **进入双阶段编排状态机**，OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages`（Claude Code）、Virtual Key 鉴权与计费全部沿用 LiteLLM 原生能力。
 
 ---
 
-## 安装用法（直接丢给你的 Agent 就行）
+## 2 步挂载到公司 LiteLLM
 
-把本仓库链接或这篇 README 直接发给你的 Coding Agent（Claude Code / Cursor / OpenCode / Antigravity / Codex 等），说一句：**「帮我装一下 MiniOrchestrator」**。
+### 1. 放到 LiteLLM 运行环境中
 
-### 给 Agent 的安装说明（3 步）
+```bash
+git clone https://github.com/IsacBieber/MiniOrchestrator.git
+# 方式 A：直接把 mini_orchestrator/ 目录放到 LiteLLM 的启动工作目录下
+# 方式 B：或直接在 LiteLLM 所在的 Python 环境安装（纯标准库，零额外依赖）
+pip install --no-deps -e ./MiniOrchestrator
+```
 
-1. **拉取仓库并装 Skill**：如果本地还没有本仓库，先 `git clone https://github.com/IsacBieber/MiniOrchestrator.git`，再把 `skills/mini-orchestrator/SKILL.md` 复制到你当前 Harness 对应的 skills 目录。
-2. **注册 stdio MCP Server**：在你的 Harness MCP 配置里新增一项 `mini-orchestrator`：
-   * `command`: `python`（或当前可用的 `python3`）
-   * `args`: `["<仓库绝对路径>/mini_orchestrator.py"]`
-   * **不要手填 API Key**：`mini_orchestrator.py` 启动时会自动复用本机已有的环境变量（`LITELLM_*` / `OPENAI_*` / `ANTHROPIC_*`）或 Harness 配置（`~/.claude/settings.json`、`~/.config/opencode/opencode.jsonc|.json`、`~/.codex/config.toml`、`~/.mini_orchestrator.json`）。
-3. **验证连通性并提示重载**：运行 `python <仓库绝对路径>/mini_orchestrator.py --check` 检查 `base_url`、`credential_source` 与可用模型，完成后提醒用户重载/重启一次 Harness 即可使用。
+### 2. 在 LiteLLM `config.yaml` 注册插件（8 行配置）
+
+完整样例见 [examples/litellm_config.yaml](examples/litellm_config.yaml)：
+
+```yaml
+model_list:
+  - model_name: deepseek-brain
+    litellm_params:
+      model: openai/deepseek-v4.1-flash
+      api_base: http://H20_HOST:8000/v1
+      api_key: "EMPTY"
+
+  - model_name: qwen-worker
+    litellm_params:
+      model: openai/Qwen4-35B-A3B
+      api_base: http://A100_HOST:8001/v1
+      api_key: "EMPTY"
+
+  # 显式编排模型（选它才触发编排）
+  - model_name: orchestrator
+    litellm_params:
+      model: mini_orchestrator/deepseek-brain+qwen-worker
+
+  # 可选通配：允许客户端自由配对，如 orch/deepseek-brain+qwen-worker
+  - model_name: "orch/*"
+    litellm_params:
+      model: "mini_orchestrator/*"
+
+litellm_settings:
+  custom_provider_map:
+    - provider: mini_orchestrator
+      custom_handler: mini_orchestrator.provider.handler
+```
+
+重启 LiteLLM Proxy 即可。团队成员**不用装任何插件或脚本**，在各自 Harness（Claude Code / Cursor / OpenCode / Cline / Codex）里正常连 LiteLLM：
+* 日常问答/单模型 → 选 `deepseek-brain` 或 `qwen-worker`；
+* 需要“大脑规划 + 小模型快速执行” → 模型切到 `orchestrator`（或 `orch/<大脑>+<小模型>`）。
 
 ---
 
-## 选模型 & 防莫名其妙触发（核心设计）
+## 状态机是怎么跑的？
 
-* **规划模型（Brain）**：就是你当前对话窗口正在用的模型，所见即所得。
-* **执行模型（Worker）**：装好后在对话里直接用自然语言查和切换（会持久化到 `~/.mini_orchestrator.json`，**所有窗口立即生效**）：
-  * `「看看 LiteLLM 上有哪些小模型」` → 调 `configure_worker(action="list_models")` 列出网关可用模型并标出推荐的小模型；
-  * `「把执行模型换成 Qwen4-35B-A3B」` → 调 `configure_worker(action="set", model="Qwen4-35B-A3B")`；
-  * `「这次用 xxx 跑」` → 单次调用 `dispatch_worker(..., model="xxx")` 临时覆盖。
-* **4 种触发模式（默认 `manual`，绝不乱触发）**：
-  * **`manual`（默认）**：完全不会擅自触发、也不烦人弹窗问；只有你明确说「交给小模型写 / 用 worker 跑」才会调，且服务端代码强制校验 `user_approved=true`。
-  * **`ask`**：遇到多文件大改动时先问你一句再派。
-  * **`auto`**：方案清楚后自动把局部「改-测-修」派给小模型（可通过说 `「以后自动用小模型」` 开启，随时说 `「恢复手动触发」` 或 `「关掉小模型」` 切回）。
-  * **`off`**：服务端彻底拦截所有派单。
+```text
+新用户指令 ──▶ [PLAN 态 · H20 大脑]（仅放行只读工具 + 虚拟工具 exit_plan_mode）
+                    │
+                    ├─ 纯问答 / 不改代码 ──▶ 直接回复文本结束（不调小模型）
+                    │
+                    └─ 调 exit_plan_mode(plan, stop_conditions)
+                         │  (插件在服务端同轮吞掉虚拟工具并无缝交接)
+                         ▼
+               [EXECUTE 态 · A100 小模型]（放行全工具 + 粘性路由 + escalate_to_planner）
+                    │
+                    ├─ 正常改文件 / 跑测试 ──▶ 透传给客户端执行（原生 Diff 审批）
+                    │
+                    └─ 满足任一条件自动弹回 PLAN 态：
+                         1. 小模型主动调 escalate_to_planner
+                         2. 连续 2 次相同报错 / 连续 3 次工具报错
+                         3. 执行步数达到检查点（默认 12 步）
+                         4. 用户发来新的 user 指令
+```
+
+* **流式 + 非流式全兼容**：流式模式下仅缓冲到工具名出现即可判断真假工具，真实工具实时透传，虚拟工具无感吞掉并原地切换模型输出。
+* **跨模型清洗 & H20 减负**：切换模型时自动剥离对方模型的 `reasoning_content` / `thinking` 块；回退给大脑前自动保留最近 4 条 tool 结果并压缩更早的冗长输出，同时发往小模型固定携带 `X-Litellm-Session-Id: orch_<sid>_exec` 命中 A100 Prefix Cache。
 
 ---
 
-## 核心机制
-
-* **3 个极简 MCP 工具**：`configure_worker`（查/换小模型与模式）、`dispatch_worker`（派单跑闭环）、`continue_worker`（按原会话与锁定模型续改）。
-* **双轨上下文 + 5 道硬熔断**：试错与编译日志留在本地进程消化，只回传 `changed_files`、`verify_result` 和基于改动前内存快照算出的精确 `diff`；内置步数、总超时、同错 2 次、复读 2 次、3 连错自动熔断。
-* **粘性路由与用户归因**：自动透传 `X-Litellm-Session-Id` 吃满 A100 Prefix Cache，自动携带 `user` / `X-Litellm-User`（`MINI_ORCH_USER` → `git config user.email` → 系统用户名）。
-* **借用 Harness 能力**：不自研并发或 worktree，支持隔离的 Harness 把隔离目录传给 `cwd` 参数即可。
-
----
-
-## 常用环境变量（全部可选）
+## 环境变量调优（全部可选）
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `MINI_ORCH_MODE` | `manual` | 触发模式：`manual` / `ask` / `auto` / `off`（持久化文件优先） |
-| `MINI_ORCH_MODEL` | `qwen-worker` | 默认 Worker 模型别名（持久化文件优先） |
-| `MINI_ORCH_BASE_URL` | 自动复用本机配置 | 网关地址（回退 `LITELLM_BASE_URL` / `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`） |
-| `MINI_ORCH_API_KEY` | 自动复用本机配置 | API Key（回退 `LITELLM_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_AUTH_TOKEN`） |
-| `MINI_ORCH_EXTRA_BODY` | `{}` | 透传参数，如关思考 `'{"chat_template_kwargs":{"enable_thinking":false}}'` |
-| `MINI_ORCH_MAX_STEPS` | `12` | 单次最大步数（硬上限 30） |
-| `MINI_ORCH_TIMEOUT_SEC` | `300` | 单次调用总超时（秒） |
-
-服务端 LiteLLM 粘性路由参考见 [examples/litellm_config.yaml](examples/litellm_config.yaml)。
+| `MINI_ORCH_PRESETS` | `{}` | JSON 预设映射，如 `'{"orch-fast":["deepseek-brain","qwen-worker"]}'` |
+| `MINI_ORCH_SAME_ERROR_ESCALATE` | `2` | 连续相同报错多少次自动回退大脑 |
+| `MINI_ORCH_CONSEC_ERROR_ESCALATE` | `3` | 连续任意工具报错多少次自动回退大脑 |
+| `MINI_ORCH_REVIEW_STEPS` | `12` | Executor 连续执行多少步回大脑检查一次 |
+| `MINI_ORCH_MAX_INTERNAL_HANDOFFS` | `2` | 单次 HTTP 请求内最多允许内部交接几次 |
+| `MINI_ORCH_MAX_TURN_HANDOFFS` | `4` | 单轮用户任务最多交接几次（超出直接由大脑全工具收尾） |
+| `MINI_ORCH_KEEP_RECENT_TOOLS` | `4` | 回退大脑时完整保留的最近 tool 结果条数 |
+| `MINI_ORCH_COMPRESS_TOOL_CHARS` | `1200` | 超过该长度的旧 tool 输出在发往大脑前压缩 |
+| `MINI_ORCH_HANDOFF_BANNER` | `true` | 流式切换模型时是否输出一行状态提示 |
+| `MINI_ORCH_EXECUTOR_EXTRA_BODY` | `{}` | 单独传给小模型的 `extra_body`（如关思考 `'{"chat_template_kwargs":{"enable_thinking":false}}'`） |
+| `MINI_ORCH_PLANNER_EXTRA_BODY` | `{}` | 单独传给大脑的 `extra_body` |
+| `MINI_ORCH_READONLY_PATTERNS` | `""` | 追加允许 `PLAN` 态放行的只读工具正则（逗号或 JSON 数组） |
+| `MINI_ORCH_SESSION_TTL_SEC` | `7200` | 会话状态内存缓存过期时间（秒） |
 
 ---
 
-## 测试
+## 自动化测试
+
+纯 Python 标准库 `unittest`，无需安装任何包：
 
 ```bash
 python -m unittest discover -s tests -v
