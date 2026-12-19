@@ -13,11 +13,26 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from mini_orchestrator.config import OrchestratorConfig  # noqa: E402
-from mini_orchestrator.provider import MiniOrchestratorHandler, handler  # noqa: E402
+from mini_orchestrator.provider import MiniOrchestratorHandler, handler, _extract_call_context  # noqa: E402
 from mini_orchestrator.tool_policy import VIRTUAL_EXIT_PLAN  # noqa: E402
 
 
 class TestLiteLLMProviderAdapter(unittest.IsolatedAsyncioTestCase):
+    def test_proxy_identity_metadata_and_request_headers_are_normalized(self) -> None:
+        context = {"optional_params": {"user": "untrusted"},
+                   "litellm_params": {
+                       "metadata": {"user_api_key_end_user_id": "end-user",
+                                    "requester_metadata": {"conversation_id": "conversation"}},
+                       "proxy_server_request": {"headers": {"X-Session-Id": "sid", "Authorization": "secret"},
+                                                "body": {"user": "body-user"}}}}
+        _, metadata, headers, user, params = _extract_call_context(context)
+        self.assertEqual(user, "end-user")
+        self.assertEqual(metadata["conversation_id"], "conversation")
+        self.assertEqual(headers, {"x-session-id": "sid"})
+        self.assertNotIn("secret", str(params))
+        context = {"litellm_params": {"proxy_server_request": {"body": {"metadata": {"user_id": "alice"}}}}}
+        self.assertEqual(_extract_call_context(context)[3], "alice")
+
     def test_module_exports_handler_singleton(self) -> None:
         self.assertIsInstance(handler, MiniOrchestratorHandler)
 
@@ -91,6 +106,25 @@ class TestLiteLLMProviderAdapter(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(streamed[-1]["is_finished"])
         self.assertEqual("".join(c["text"] for c in streamed), "Hello from deepseek-brain")
+
+    async def test_sync_streaming_is_incremental_inside_running_loop(self) -> None:
+        events = []
+
+        async def backend(*args):
+            async def gen():
+                for piece in ("a", "b"):
+                    events.append(piece)
+                    yield {"choices": [{"delta": {"content": piece}}]}
+
+            return gen()
+
+        custom = MiniOrchestratorHandler(config=OrchestratorConfig(), backend_call=backend)
+        it = custom.streaming("brain+worker", [{"role": "user", "content": "Hi"}])
+        self.assertEqual(next(it)["text"], "a")
+        self.assertEqual(events, ["a"])
+        self.assertEqual(next(it)["text"], "b")
+        self.assertTrue(next(it)["is_finished"])
+        it.close()
 
     def test_sync_completion_and_streaming_wrappers(self) -> None:
         async def mock_backend(model, messages, tools, stream, headers, extra_body, passthrough) -> Any:

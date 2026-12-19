@@ -1,11 +1,11 @@
 # LiteLLM Proxy config with MiniOrchestrator CustomLLM plugin
 #
-# 1. Put the `mini_orchestrator/` folder next to this config.yaml
-#    (or `pip install -e .` into your LiteLLM Proxy Python environment).
-# 2. Start LiteLLM: `litellm --config litellm_config.yaml --port 4000`
+# In the LiteLLM Proxy environment, install the wheel or run pip install --no-deps -e .
+# Replace both model IDs, api_base values and credentials below. These are examples.
+# Merge this into your existing authenticated proxy configuration before starting it.
 
 model_list:
-  # Brain model on H20 (direct single-model usage & Planner role)
+  # Use the actual served model ID for your DeepSeek V4.1 Flash 1214 deployment.
   - model_name: deepseek-brain
     litellm_params:
       model: openai/deepseek-v4.1-flash
@@ -25,27 +25,31 @@ model_list:
       api_base: http://A100_HOST:8002/v1
       api_key: "EMPTY"
 
-  # Explicit Orchestrator model: users pick `orchestrator` in their Harness
-  # to run DeepSeek (Planner) + Qwen4-35B (Executor) two-phase loop.
+  # Clients only send model=orchestrator. Both backends must support function calling.
   - model_name: orchestrator
     litellm_params:
       model: mini_orchestrator/deepseek-brain+qwen-worker
+    model_info:
+      mode: chat
+      supports_function_calling: true
 
-  # Optional wildcard route: lets users freely combine any pair in LiteLLM,
-  # e.g. `orch/deepseek-brain+qwen-worker`
-  - model_name: "orch/*"
-    litellm_params:
-      model: "mini_orchestrator/*"
+  # Optional. Enable only if callers may select the underlying model groups.
+  # - model_name: "orch/*"
+  #   litellm_params:
+  #     model: "mini_orchestrator/*"
 
 litellm_settings:
   custom_provider_map:
     - provider: mini_orchestrator
       custom_handler: mini_orchestrator.provider.handler
+      # Optional replacement for centrally managed tools, with examples/ on PYTHONPATH
+      # custom_handler: gateway_handler.handler
 
 router_settings:
   routing_strategy: least-busy
-  # Recommended: enable Redis so Session Affinity pins `X-Litellm-Session-Id`
-  # (`orch_<sid>_exec`) to the same A100 replica to maximize Prefix Cache hits.
-  redis_host: os.environ/REDIS_HOST
-  redis_port: 6379
-  redis_password: os.environ/REDIS_PASSWORD
+  # Optional on compatible LiteLLM versions. This selects a deployment.
+  # The plugin's plan and review state is stored separately (MINI_ORCH_SESSION_DB).
+  # optional_pre_call_checks: ["session_affinity"]
+  # redis_host: os.environ/REDIS_HOST
+  # redis_port: 6379
+  # redis_password: os.environ/REDIS_PASSWORD

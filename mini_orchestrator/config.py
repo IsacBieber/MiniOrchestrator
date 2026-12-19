@@ -93,7 +93,9 @@ def _parse_str_list(val: str) -> List[str]:
     return [part.strip() for part in stripped.split(",") if part.strip()]
 
 
-def parse_model_pair(model_name: str, presets: Optional[Dict[str, Tuple[str, str]]] = None) -> Tuple[str, str]:
+def parse_model_pair(
+    model_name: str, presets: Optional[Dict[str, Tuple[str, str]]] = None
+) -> Tuple[str, str]:
     """Resolve model string like 'mini_orchestrator/deepseek-brain+qwen-worker' or preset name into (planner, executor)."""
     if not model_name or not isinstance(model_name, str):
         raise ValueError("Model name must be a non-empty string.")
@@ -117,8 +119,7 @@ def parse_model_pair(model_name: str, presets: Optional[Dict[str, Tuple[str, str
 
     raise ValueError(
         "Cannot parse orchestrator model %r. Use '<planner>+<executor>' "
-        "(e.g. 'mini_orchestrator/deepseek-brain+qwen-worker') or configure MINI_ORCH_PRESETS."
-        % model_name
+        "(e.g. 'mini_orchestrator/deepseek-brain+qwen-worker') or configure MINI_ORCH_PRESETS." % model_name
     )
 
 
@@ -130,11 +131,21 @@ class OrchestratorConfig:
     same_error_escalate: int = 2
     consecutive_error_escalate: int = 3
     review_checkpoint_steps: int = 12
-    max_internal_handoffs: int = 2
-    max_turn_handoffs: int = 4
+    max_review_steps: int = 24
+    max_internal_handoffs: int = 4
+    max_turn_handoffs: int = 16
     keep_recent_tool_results: int = 4
     compress_tool_chars: int = 1200
-    emit_handoff_banner: bool = True
+    compact_batch: int = 4
+    require_approval: bool = False
+    gateway_only: bool = False
+    max_gateway_calls: int = 24
+    gateway_parallel_reads: int = 4
+    gateway_timeout_sec: float = 30.0
+    replay_bytes: int = 16 * 1024 * 1024
+    strict_tool_history: str = "auto"
+    emit_handoff_banner: bool = False
+    session_db: str = ""
     planner_extra_body: Dict[str, Any] = field(default_factory=dict)
     executor_extra_body: Dict[str, Any] = field(default_factory=dict)
     extra_readonly_patterns: List[str] = field(default_factory=list)
@@ -150,12 +161,26 @@ class OrchestratorConfig:
             consecutive_error_escalate=_parse_int(
                 os.environ.get("MINI_ORCH_CONSEC_ERROR_ESCALATE", ""), 3, 1, 20
             ),
-            review_checkpoint_steps=_parse_int(os.environ.get("MINI_ORCH_REVIEW_STEPS", ""), 12, 2, 100),
-            max_internal_handoffs=_parse_int(os.environ.get("MINI_ORCH_MAX_INTERNAL_HANDOFFS", ""), 2, 1, 5),
-            max_turn_handoffs=_parse_int(os.environ.get("MINI_ORCH_MAX_TURN_HANDOFFS", ""), 4, 1, 20),
+            review_checkpoint_steps=_parse_int(os.environ.get("MINI_ORCH_REVIEW_STEPS", ""), 12, 1, 100),
+            max_review_steps=_parse_int(os.environ.get("MINI_ORCH_MAX_REVIEW_STEPS", ""), 24, 1, 200),
+            max_internal_handoffs=_parse_int(os.environ.get("MINI_ORCH_MAX_INTERNAL_HANDOFFS", ""), 4, 1, 20),
+            max_turn_handoffs=_parse_int(os.environ.get("MINI_ORCH_MAX_TURN_HANDOFFS", ""), 16, 1, 100),
             keep_recent_tool_results=_parse_int(os.environ.get("MINI_ORCH_KEEP_RECENT_TOOLS", ""), 4, 0, 20),
-            compress_tool_chars=_parse_int(os.environ.get("MINI_ORCH_COMPRESS_TOOL_CHARS", ""), 1200, 200, 20000),
-            emit_handoff_banner=_parse_bool(os.environ.get("MINI_ORCH_HANDOFF_BANNER", ""), True),
+            compress_tool_chars=_parse_int(
+                os.environ.get("MINI_ORCH_COMPRESS_TOOL_CHARS", ""), 1200, 200, 20000
+            ),
+            compact_batch=_parse_int(os.environ.get("MINI_ORCH_COMPACT_BATCH", ""), 4, 0, 100),
+            require_approval=_parse_bool(os.environ.get("MINI_ORCH_REQUIRE_APPROVAL", ""), False),
+            gateway_only=_parse_bool(os.environ.get("MINI_ORCH_GATEWAY_ONLY", ""), False),
+            max_gateway_calls=_parse_int(os.environ.get("MINI_ORCH_MAX_GATEWAY_CALLS", ""), 24, 1, 200),
+            gateway_parallel_reads=_parse_int(
+                os.environ.get("MINI_ORCH_GATEWAY_PARALLEL_READS", ""), 4, 1, 16
+            ),
+            gateway_timeout_sec=_parse_float(os.environ.get("MINI_ORCH_GATEWAY_TIMEOUT_SEC", ""), 30.0, 0.1),
+            replay_bytes=_parse_int(os.environ.get("MINI_ORCH_REPLAY_MIB", ""), 16, 0, 512) * 1024 * 1024,
+            strict_tool_history=os.environ.get("MINI_ORCH_STRICT_TOOL_HISTORY", "auto").strip().lower(),
+            emit_handoff_banner=_parse_bool(os.environ.get("MINI_ORCH_HANDOFF_BANNER", ""), False),
+            session_db=os.environ.get("MINI_ORCH_SESSION_DB", "").strip(),
             planner_extra_body=_parse_json_dict(
                 os.environ.get("MINI_ORCH_PLANNER_EXTRA_BODY", ""), "MINI_ORCH_PLANNER_EXTRA_BODY"
             ),

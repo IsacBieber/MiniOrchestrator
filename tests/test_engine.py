@@ -85,7 +85,18 @@ class TestOrchestratorEngine(unittest.IsolatedAsyncioTestCase):
                     "usage": {"prompt_tokens": 15, "completion_tokens": 5},
                 }
             if idx == 4:
-                # Turn 4: 2nd identical error auto-escalated to Planner in PLAN state!
+                # On the second failure only the progress report tool is available.
+                self.assertEqual(model, "qwen-worker")
+                self.assertEqual(calls[-1]["tools"], ["enter_plan_mode"])
+                self.assertEqual(passthrough["tool_choice"], "required")
+                return {"choices": [{"message": {"role": "assistant", "tool_calls": [
+                    _tc("review", "enter_plan_mode", {"reason": "second failure", "summary": "inspected a.py",
+                                                         "verified": "two failed edits", "remaining": "repair edit"})
+                ]}, "finish_reason": "tool_calls"}]}
+            if idx == 5:
+                self.assertIn("two failed edits", messages[0]["content"])
+                self.assertIn("Edit a.py to return x+1", messages[0]["content"])
+                self.assertEqual(calls[-1]["tools"], ["Read", VIRTUAL_EXIT_PLAN])
                 return {
                     "choices": [{"message": {"role": "assistant", "content": "I will fix the design."}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 25, "completion_tokens": 8},

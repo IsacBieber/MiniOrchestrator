@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import threading
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, AsyncIterator, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from mini_orchestrator.config import OrchestratorConfig
 from mini_orchestrator.engine import BackendCaller, OrchestratorEngine
+from mini_orchestrator.gateway_tools import GatewayTool
 
 try:
     import litellm  # type: ignore
@@ -44,13 +46,16 @@ _PASSTHROUGH_KEYS = (
     "tool_choice",
     "parallel_tool_calls",
     "response_format",
+    "stream_options",
     "presence_penalty",
     "frequency_penalty",
     "timeout",
 )
 
 
-def _extract_call_context(kwargs: Dict[str, Any]) -> Tuple[
+def _extract_call_context(
+    kwargs: Dict[str, Any],
+) -> Tuple[
     List[Dict[str, Any]],
     Dict[str, Any],
     Dict[str, Any],
@@ -71,20 +76,53 @@ def _extract_call_context(kwargs: Dict[str, Any]) -> Tuple[
     eff_metadata: Dict[str, Any] = dict(metadata) if isinstance(metadata, dict) else {}
 
     headers: Dict[str, Any] = {}
-    for src in (kwargs.get("headers"), opt.get("headers"), kwargs.get("extra_headers"), opt.get("extra_headers")):
+    for src in (
+        kwargs.get("headers"),
+        opt.get("headers"),
+        kwargs.get("extra_headers"),
+        opt.get("extra_headers"),
+    ):
         if isinstance(src, dict):
             headers.update(src)
 
     # LiteLLM Proxy places request headers in metadata/litellm_params in some versions
     lp = kwargs.get("litellm_params")
     if isinstance(lp, dict):
-        if isinstance(lp.get("metadata"), dict) and not eff_metadata:
-            eff_metadata.update(lp["metadata"])
+        for key in ("metadata", "litellm_metadata"):
+            if isinstance(lp.get(key), dict):
+                eff_metadata.update(lp[key])
+        if lp.get("litellm_session_id"):
+            eff_metadata["session_id"] = lp["litellm_session_id"]
         for hsrc in (lp.get("headers"), lp.get("extra_headers")):
             if isinstance(hsrc, dict):
                 headers.update(hsrc)
 
-    user = opt.get("user") or kwargs.get("user")
+    # Proxy v1.114 carries the end user in auth metadata, and may nest
+    # conversation identifiers under requester_metadata (notably Responses).
+    proxy = lp.get("proxy_server_request") if isinstance(lp, dict) else None
+    proxy = proxy if isinstance(proxy, dict) else {}
+    body = proxy.get("body") if isinstance(proxy.get("body"), dict) else {}
+    request_meta = eff_metadata.get("requester_metadata")
+    request_meta = request_meta if isinstance(request_meta, dict) else {}
+    body_meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    for key in ("session_id", "conversation_id"):
+        value = request_meta.get(key) or body_meta.get(key)
+        if value and not eff_metadata.get(key):
+            eff_metadata[key] = value
+    for source in (eff_metadata.get("headers"), proxy.get("headers")):
+        if isinstance(source, dict):
+            for key, value in source.items():
+                lower = str(key).lower()
+                if lower in ("x-litellm-session-id", "x-session-id", "x-claude-code-session-id"):
+                    headers[lower] = value
+    user = (
+        eff_metadata.get("user_api_key_end_user_id")
+        or opt.get("user")
+        or kwargs.get("user")
+        or body.get("user")
+        or request_meta.get("user_id")
+        or body_meta.get("user_id")
+    )
     eff_user = str(user) if user else None
 
     passthrough: Dict[str, Any] = {}
@@ -194,6 +232,9 @@ async def _default_litellm_backend(
 
     if extra_headers:
         call_kwargs["extra_headers"] = extra_headers
+        sticky_id = extra_headers.get("X-Litellm-Session-Id")
+        if sticky_id:
+            call_kwargs["metadata"] = {"session_id": sticky_id}
     if extra_body:
         call_kwargs["extra_body"] = extra_body
 
@@ -241,11 +282,14 @@ class MiniOrchestratorHandler(CustomLLM):
         self,
         config: Optional[OrchestratorConfig] = None,
         backend_call: Optional[BackendCaller] = None,
+        gateway_tools: Iterable[GatewayTool] = (),
     ) -> None:
         super().__init__()
         self.config = config if config is not None else OrchestratorConfig.from_env()
-        self.engine = OrchestratorEngine(self.config)
-        self._backend_call: BackendCaller = backend_call if backend_call is not None else _default_litellm_backend
+        self.engine = OrchestratorEngine(self.config, gateway_tools=gateway_tools)
+        self._backend_call: BackendCaller = (
+            backend_call if backend_call is not None else _default_litellm_backend
+        )
 
     async def acompletion(
         self,
@@ -299,14 +343,23 @@ class MiniOrchestratorHandler(CustomLLM):
         messages: List[Dict[str, Any]],
         **kwargs: Any,
     ) -> Iterator[Dict[str, Any]]:
-        async def _collect() -> List[Dict[str, Any]]:
-            items: List[Dict[str, Any]] = []
-            async for ch in self.astreaming(model=model, messages=messages, **kwargs):
-                items.append(ch)
-            return items
-
-        for item in _run_coro_sync(_collect()):
-            yield item
+        # Pull one chunk at a time, even from a caller with an already running loop.
+        stream = self.astreaming(model=model, messages=messages, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            loop = asyncio.new_event_loop()
+            try:
+                while True:
+                    try:
+                        item = worker.submit(loop.run_until_complete, stream.__anext__()).result()
+                    except StopAsyncIteration:
+                        break
+                    yield item
+            finally:
+                try:
+                    worker.submit(loop.run_until_complete, stream.aclose()).result()
+                    worker.submit(loop.run_until_complete, loop.shutdown_asyncgens()).result()
+                finally:
+                    loop.close()
 
 
 handler = MiniOrchestratorHandler()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mini-orchestrator"
-version = "0.2.0"
+version = "0.3.0rc1"
 description = "LiteLLM CustomLLM plugin pairing a Planner brain model with a fast Executor worker model."
 readme = "README.md"
 license = {text = "MIT"}

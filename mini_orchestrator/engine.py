@@ -1,25 +1,55 @@
-"""Core two-phase orchestration state machine (non-streaming + streaming GenericStreamingChunk)."""
+"""One control loop for streaming and non-streaming LiteLLM calls."""
 
 from __future__ import annotations
 
 import copy
 import json
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
+from mini_orchestrator import approval
+from mini_orchestrator.gateway_tools import GatewayTool, GatewayTools
+from mini_orchestrator.history import (
+    RECALL,
+    RECALL_SCHEMA,
+    EvidenceCache,
+    ReplayCache,
+    ToolHistory,
+    model_view,
+)
+from mini_orchestrator.protocol import (
+    _assemble,
+    _chunk,
+    _extract_choice_message,
+    _extract_stream_delta,
+    _issue_call_ids,
+    _merge_tool_deltas,
+    _merge_usage,
+    _tc_args,
+    _tc_name,
+    _tool_chunks,
+    _valid_calls,
+    reasoning_field,
+)
 from mini_orchestrator.config import OrchestratorConfig, parse_model_pair
 from mini_orchestrator.session_store import (
     OrchestratorSession,
     SessionStore,
+    SessionConflict,
+    caller_scope,
     derive_session_id,
 )
 from mini_orchestrator.tool_policy import (
-    VIRTUAL_ESCALATE,
+    LEGACY_ESCALATE,
+    VIRTUAL_ENTER_PLAN,
     VIRTUAL_EXIT_PLAN,
     VIRTUAL_TOOL_NAMES,
     build_tools_for_role,
     detect_tool_result_errors,
+    extract_tool_name,
     has_new_user_turn,
     prepare_messages_for_role,
+    verification_key,
 )
 
 # Async callback signature:
@@ -30,612 +60,572 @@ BackendCaller = Callable[
 ]
 
 
-def _merge_usage(acc: Dict[str, int], u: Optional[Dict[str, Any]]) -> None:
-    if not isinstance(u, dict):
-        return
-    acc["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-    acc["completion_tokens"] += int(u.get("completion_tokens") or 0)
-    acc["total_tokens"] = acc["prompt_tokens"] + acc["completion_tokens"]
+def _feedback(messages: List[dict]) -> List[dict]:
+    result = []
+    for m in reversed(messages):
+        if m.get("role") != "tool":
+            break
+        result.append(m)
+    return result[::-1]
 
 
-def _parse_json_obj(raw: Any) -> Dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            loaded = json.loads(raw)
-            if isinstance(loaded, dict):
-                return loaded
-        except json.JSONDecodeError:
-            pass
-    return {}
+def _previous_ids(messages: List[dict]) -> List[str]:
+    """An interruption can follow either a tool request or its result."""
+    for m in reversed(messages[:-1]):
+        if m.get("role") == "assistant":
+            return [str(c["id"]) for c in m.get("tool_calls") or [] if c.get("id")]
+        if m.get("role") == "user":
+            break
+    return []
 
 
-def _extract_choice_message(resp: Any) -> Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]:
-    """Normalize dict or ModelResponse-like object into (content, tool_calls, finish_reason, usage)."""
-    if isinstance(resp, dict):
-        choices = resp.get("choices") or []
-        first = choices[0] if choices else {}
-        msg = first.get("message") or {}
-        content = msg.get("content") or ""
-        tcs = msg.get("tool_calls") or []
-        finish_reason = first.get("finish_reason") or "stop"
-        usage = resp.get("usage") or {}
-        return str(content), copy.deepcopy(tcs), str(finish_reason), dict(usage)
-
-    # Object attribute access (e.g., litellm.ModelResponse)
-    choices = getattr(resp, "choices", None) or []
-    first = choices[0] if choices else None
-    msg = getattr(first, "message", None)
-    content = getattr(msg, "content", None) or ""
-    raw_tcs = getattr(msg, "tool_calls", None) or []
-    norm_tcs: List[Dict[str, Any]] = []
-    for tc in raw_tcs:
-        if isinstance(tc, dict):
-            norm_tcs.append(copy.deepcopy(tc))
+def _review_trigger(s: OrchestratorSession, results: List[dict], cfg: OrchestratorConfig) -> str:
+    for m in results:
+        check = s.pending.get(m.get("tool_call_id"))
+        if not check:
+            continue
+        if detect_tool_result_errors([m])[0] or m.get("is_error") is True:
+            count = s.failed_checks.get(check, 0) + 1
+            s.failed_checks[check] = count
+            if count >= cfg.same_error_escalate:
+                return "The same verification failed %d times." % count
         else:
-            fn = getattr(tc, "function", None)
-            norm_tcs.append(
-                {
-                    "id": getattr(tc, "id", "") or "",
-                    "type": getattr(tc, "type", "function") or "function",
-                    "function": {
-                        "name": getattr(fn, "name", "") or "",
-                        "arguments": getattr(fn, "arguments", "") or "{}",
-                    },
-                }
-            )
-    finish_reason = getattr(first, "finish_reason", None) or "stop"
-    raw_usage = getattr(resp, "usage", None)
-    if isinstance(raw_usage, dict):
-        usage = dict(raw_usage)
-    elif raw_usage is not None:
-        usage = {
-            "prompt_tokens": int(getattr(raw_usage, "prompt_tokens", 0) or 0),
-            "completion_tokens": int(getattr(raw_usage, "completion_tokens", 0) or 0),
-            "total_tokens": int(getattr(raw_usage, "total_tokens", 0) or 0),
-        }
+            s.failed_checks.pop(check, None)
+    failed, sig = detect_tool_result_errors(results)
+    if failed:
+        s.clean_segment = False
+        s.consecutive_tool_errors += 1
+        s.same_error_count = s.same_error_count + 1 if sig == s.last_error_sig else 1
+        s.last_error_sig = sig
+        if s.same_error_count >= cfg.same_error_escalate:
+            return "Repeated identical failure (%d times)." % s.same_error_count
+        if s.consecutive_tool_errors >= cfg.consecutive_error_escalate:
+            return "Consecutive tool failures (%d)." % s.consecutive_tool_errors
     else:
-        usage = {}
-    return str(content), norm_tcs, str(finish_reason), usage
+        s.consecutive_tool_errors = s.same_error_count = 0
+        s.last_error_sig = ""
+    if s.exec_steps >= (s.review_after or cfg.review_checkpoint_steps):
+        return "Scheduled review after %d executor invocations." % s.exec_steps
+    return ""
 
 
-def _extract_stream_delta(chunk: Any) -> Tuple[str, List[Dict[str, Any]], Optional[str], Optional[Dict[str, Any]]]:
-    """Normalize dict or ModelResponseStream chunk into (text, tool_call_deltas, finish_reason, usage)."""
-    if isinstance(chunk, dict):
-        choices = chunk.get("choices") or []
-        first = choices[0] if choices else {}
-        delta = first.get("delta") or {}
-        text = delta.get("content") or ""
-        tcs = delta.get("tool_calls") or []
-        finish_reason = first.get("finish_reason")
-        usage = chunk.get("usage")
-        return str(text), list(tcs), finish_reason, usage
-
-    choices = getattr(chunk, "choices", None) or []
-    first = choices[0] if choices else None
-    delta = getattr(first, "delta", None)
-    text = (getattr(delta, "content", None) or "") if delta is not None else ""
-    raw_tcs = (getattr(delta, "tool_calls", None) or []) if delta is not None else []
-    norm_tcs: List[Dict[str, Any]] = []
-    for tc in raw_tcs:
-        if isinstance(tc, dict):
-            norm_tcs.append(tc)
-        else:
-            fn = getattr(tc, "function", None)
-            norm_tcs.append(
-                {
-                    "index": getattr(tc, "index", 0) or 0,
-                    "id": getattr(tc, "id", None),
-                    "type": getattr(tc, "type", "function"),
-                    "function": {
-                        "name": getattr(fn, "name", None) if fn is not None else None,
-                        "arguments": getattr(fn, "arguments", None) if fn is not None else None,
-                    },
-                }
-            )
-    finish_reason = getattr(first, "finish_reason", None) if first is not None else None
-    raw_usage = getattr(chunk, "usage", None)
-    usage = None
-    if isinstance(raw_usage, dict):
-        usage = raw_usage
-    elif raw_usage is not None:
-        usage = {
-            "prompt_tokens": int(getattr(raw_usage, "prompt_tokens", 0) or 0),
-            "completion_tokens": int(getattr(raw_usage, "completion_tokens", 0) or 0),
-            "total_tokens": int(getattr(raw_usage, "total_tokens", 0) or 0),
-        }
-    return str(text), norm_tcs, finish_reason, usage
+def _report(args: dict, *, required: bool = False) -> str:
+    fields = ("reason", "summary", "verified", "remaining")
+    values = {
+        name: args[name].strip() for name in fields if isinstance(args.get(name), str) and args[name].strip()
+    }
+    if "reason" not in values or (required and len(values) < len(fields)):
+        return ""
+    return json.dumps(values, ensure_ascii=False)
 
 
-def _tc_name(tc: Dict[str, Any]) -> str:
-    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-    return str(fn.get("name") or "").strip()
-
-
-def _tc_args(tc: Dict[str, Any]) -> Dict[str, Any]:
-    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-    return _parse_json_obj(fn.get("arguments"))
+@dataclass
+class Invocation:
+    content: str = ""
+    calls: List[dict] = field(default_factory=list)
+    states: dict = field(default_factory=dict)
+    finish: str = "stop"
+    opaque: Optional[str] = field(default=None, repr=False)
+    delayed: bool = False
 
 
 class OrchestratorEngine:
-    """Two-phase PLAN <-> EXECUTE state machine running inside LiteLLM CustomLLM."""
-
-    def __init__(self, config: OrchestratorConfig, store: Optional[SessionStore] = None) -> None:
+    def __init__(
+        self,
+        config: OrchestratorConfig,
+        store: Optional[SessionStore] = None,
+        gateway_tools: Iterable[GatewayTool] = (),
+    ) -> None:
+        self.gateway = GatewayTools(gateway_tools)
         self.config = config
-        self.store = store if store is not None else SessionStore(
-            ttl_sec=config.session_ttl_sec,
-            max_sessions=config.max_sessions,
+        self.store = (
+            store
+            if store is not None
+            else SessionStore(
+                ttl_sec=config.session_ttl_sec, max_sessions=config.max_sessions, db_path=config.session_db
+            )
         )
+        self.replay = ReplayCache(config.replay_bytes, config.session_ttl_sec)
+        self.evidence = EvidenceCache()
 
-    def _prepare_session_turn(
+    def _begin(
         self,
         model: str,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]],
-        metadata: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, Any]],
+        messages: List[dict],
+        metadata: Optional[dict],
+        headers: Optional[dict],
         user: Optional[str],
-        extra_body: Optional[Dict[str, Any]],
-    ) -> Tuple[OrchestratorSession, str]:
+        extra: dict,
+        can_execute: bool,
+        server_tools: bool = False,
+    ) -> OrchestratorSession:
         planner, executor = parse_model_pair(model, presets=self.config.presets)
-        sid = derive_session_id(
-            messages=messages,
-            model=model,
-            metadata=metadata,
-            headers=headers,
-            user=user,
-            extra_body=extra_body,
+        sid = derive_session_id(messages, model, metadata, headers, user, extra)
+        new_user = has_new_user_turn(messages)
+        feedback = _feedback(messages)
+        ids = _previous_ids(messages) if new_user else [str(m.get("tool_call_id") or "") for m in feedback]
+        if "" in ids:
+            raise SessionConflict("缺少工具调用 ID，无法核对结果。")
+        choice = approval.decision(messages)
+        s = self.store.checkout(
+            sid,
+            planner,
+            executor,
+            caller_scope(model, metadata, headers, user),
+            ids,
+            new_user,
+            choice.reference,
         )
-        session = self.store.get_or_create(sid, planner, executor)
-
-        if not tools:
-            session.reset_for_new_user_turn()
-            return session, ""
-
-        if has_new_user_turn(messages):
-            session.reset_for_new_user_turn()
-            return session, ""
-
-        escalation_reason = ""
-        if session.state == "EXECUTE":
-            has_err, err_sig = detect_tool_result_errors(messages)
-            if has_err:
-                session.consecutive_tool_errors += 1
-                if err_sig and err_sig == session.last_error_sig:
-                    session.same_error_count += 1
-                else:
-                    session.last_error_sig = err_sig
-                    session.same_error_count = 1
+        if (
+            s.server_tools != server_tools
+            and not choice.cancel
+            and not s.text_only
+            and (not new_user or s.state in ("EXECUTE", "REVIEW_DUE", "AWAITING_APPROVAL"))
+        ):
+            raise SessionConflict("工具执行环境与原任务不同，未切换执行权限。")
+        if not new_user and ids and ids == s.retry_ids:
+            return s
+        s.retry_ids = [] if new_user else ids
+        if new_user:
+            if s.state == "AWAITING_APPROVAL":
+                if choice.cancel:
+                    self.replay.discard(s.task_id)
+                if approval.apply_decision(s, choice, can_execute):
+                    s.turn_handoffs = 0
+                    self.store.touch(s)
+                    return s
+                s.turn_handoffs = 0
+            elif s.state in ("EXECUTE", "REVIEW_DUE"):
+                s.review_reason = "User interrupted execution. Do not act on the new instruction."
+                s.state, s.turn_handoffs = "REVIEW_DUE", 0
+            elif s.state == "PAUSED" or (s.state == "PLAN" and (s.review_reason or s.pending)):
+                s.state, s.turn_handoffs = "PLAN", 0
+                s.review_reason = (
+                    "New message while gathering evidence. Recheck current state before continuing."
+                )
             else:
-                session.consecutive_tool_errors = 0
-                session.last_error_sig = ""
-                session.same_error_count = 0
+                if s.owner:
+                    self.replay.discard(s.task_id)
+                    s.reset_for_new_user_turn()
+                s.text_only = not can_execute
+                s.server_tools = server_tools
+            s.approval_required = s.approval_required or self.config.require_approval or choice.requested
+            s.awaiting_plan_text = s.awaiting_plan_text or choice.requested
+            s.cancellation = choice.cancel
+            s.extendible = False
+        elif s.state == "EXECUTE":
+            if not feedback and s.pending:
+                raise SessionConflict("尚未收到对应的工具结果。")
+            s.review_reason = _review_trigger(s, feedback, self.config)
+            if s.review_reason:
+                s.state = "REVIEW_DUE"
+        elif s.state == "PLAN" and s.extendible and detect_tool_result_errors(feedback)[0]:
+            s.extendible = False
+        elif s.state == "AWAITING_APPROVAL":
+            raise SessionConflict("等待用户确认当前计划，未执行。")
+        s.pending.clear()
+        return s
 
-            if session.same_error_count >= self.config.same_error_escalate:
-                session.state = "PLAN"
-                escalation_reason = "Repeated identical tool/test failure (%dx)." % session.same_error_count
-            elif session.consecutive_tool_errors >= self.config.consecutive_error_escalate:
-                session.state = "PLAN"
-                escalation_reason = (
-                    "Too many consecutive tool errors (%dx)." % session.consecutive_tool_errors
-                )
-            elif session.exec_steps >= self.config.review_checkpoint_steps:
-                session.state = "PLAN"
-                session.exec_steps = 0
-                escalation_reason = (
-                    "Reached execution review checkpoint (%d steps)." % self.config.review_checkpoint_steps
-                )
-
-        return session, escalation_reason
-
-    def _role_params(
-        self,
-        session: OrchestratorSession,
-        role: str,
-        base_headers: Dict[str, Any],
-        base_extra_body: Dict[str, Any],
-    ) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
-        if role == "PLAN":
-            target_model = session.planner_model
-            sticky_id = "orch_%s_plan" % session.session_id
-            role_extra = copy.deepcopy(self.config.planner_extra_body)
+    def _request(
+        self, s: OrchestratorSession, role: str, tools: List[dict], params: dict
+    ) -> Tuple[str, dict, dict, dict]:
+        planning = role == "PLAN"
+        target = s.planner_model if planning else s.executor_model
+        sticky = "orch_%s_%s" % (s.session_id, "plan" if planning else "exec")
+        # Incoming gateway credentials must not be forwarded to either model server.
+        h = {"X-Litellm-Session-Id": sticky}
+        extra = copy.deepcopy(params.get("extra_body") or {})
+        extra.update(
+            copy.deepcopy(self.config.planner_extra_body if planning else self.config.executor_extra_body)
+        )
+        reserved = {
+            "model",
+            "messages",
+            "input",
+            "tools",
+            "functions",
+            "function_call",
+            "tool_choice",
+            "parallel_tool_calls",
+            "stream",
+            "session_id",
+            "conversation_id",
+            "user",
+            "metadata",
+            "authorization",
+            "api_key",
+            "x-api-key",
+            "x-litellm-api-key",
+            "api_base",
+            "base_url",
+            "headers",
+            "extra_headers",
+            "proxy_server_request",
+            "litellm_params",
+        }
+        extra = {k: v for k, v in extra.items() if str(k).lower() not in reserved}
+        options = {k: copy.deepcopy(v) for k, v in params.items() if k != "extra_body"}
+        if role == "REVIEW_DUE":
+            options.pop("response_format", None)
+            options["tool_choice"] = "required"
+            options.pop("parallel_tool_calls", None)
         else:
-            target_model = session.executor_model
-            sticky_id = "orch_%s_exec" % session.session_id
-            role_extra = copy.deepcopy(self.config.executor_extra_body)
-
-        headers = {str(k): str(v) for k, v in (base_headers or {}).items() if v is not None}
-        headers["X-Litellm-Session-Id"] = sticky_id
-
-        merged_extra = copy.deepcopy(base_extra_body or {})
-        merged_extra.update(role_extra)
-        return target_model, headers, merged_extra
+            choice = options.get("tool_choice")
+            if choice == "none" and tools:
+                # The client forbids external tools. Private handoffs stay server-side.
+                options.pop("tool_choice", None)
+            if isinstance(choice, dict) and (
+                extract_tool_name(choice) in (VIRTUAL_TOOL_NAMES | {RECALL})
+                or extract_tool_name(choice) not in {extract_tool_name(t) for t in tools}
+            ):
+                options.pop("tool_choice", None)
+        return target, h, extra, options
 
     async def run_completion(
         self,
         model: str,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]],
-        metadata: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, Any]],
+        messages: List[dict],
+        tools: Optional[List[dict]],
+        metadata: Optional[dict],
+        headers: Optional[dict],
         user: Optional[str],
-        passthrough_params: Dict[str, Any],
+        passthrough_params: dict,
         backend_call: BackendCaller,
-    ) -> Dict[str, Any]:
-        extra_body = passthrough_params.get("extra_body") if isinstance(passthrough_params.get("extra_body"), dict) else {}
-        session, escalation_reason = self._prepare_session_turn(
-            model=model,
-            messages=messages,
-            tools=tools,
-            metadata=metadata,
-            headers=headers,
-            user=user,
-            extra_body=extra_body,
-        )
-
-        # Plain Q&A (no tools): direct Planner call
-        if not tools:
-            target_model, req_headers, req_extra = self._role_params(session, "PLAN", headers or {}, extra_body)
-            resp = await backend_call(target_model, copy.deepcopy(messages), [], False, req_headers, req_extra, passthrough_params)
-            content, tcs, finish_reason, usage = _extract_choice_message(resp)
-            session.last_model_used = target_model
-            self.store.touch(session)
-            total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-            _merge_usage(total_usage, usage)
-            return {
-                "model": model,
-                "content": content,
-                "tool_calls": tcs,
-                "finish_reason": finish_reason,
-                "usage": total_usage,
-                "state": session.state,
-                "model_used": target_model,
-            }
-
-        total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        working_messages = copy.deepcopy(messages)
-        handoffs_this_call = 0
-
-        while True:
-            force_direct = session.turn_handoffs >= self.config.max_turn_handoffs
-            role = "PLAN" if force_direct else session.state
-            target_model, req_headers, req_extra = self._role_params(session, role, headers or {}, extra_body)
-            role_msgs = prepare_messages_for_role(
-                working_messages,
-                role=role,
-                target_model=target_model,
-                session=session,
-                config=self.config,
-                escalation_reason=escalation_reason,
-                force_direct=force_direct,
-            )
-            role_tools = build_tools_for_role(tools, role=role, config=self.config, force_direct=force_direct)
-
-            resp = await backend_call(target_model, role_msgs, role_tools, False, req_headers, req_extra, passthrough_params)
-            content, tcs, finish_reason, usage = _extract_choice_message(resp)
-            _merge_usage(total_usage, usage)
-            session.last_model_used = target_model
-
-            virtual_calls = [tc for tc in tcs if _tc_name(tc) in VIRTUAL_TOOL_NAMES]
-            real_calls = [tc for tc in tcs if _tc_name(tc) not in VIRTUAL_TOOL_NAMES]
-
-            if virtual_calls and not real_calls and handoffs_this_call < self.config.max_internal_handoffs and not force_direct:
-                vcall = virtual_calls[0]
-                vname = _tc_name(vcall)
-                vargs = _tc_args(vcall)
-
-                if vname == VIRTUAL_EXIT_PLAN:
-                    session.active_plan = str(vargs.get("plan") or content or "").strip()
-                    session.stop_conditions = str(vargs.get("stop_conditions") or "").strip()
-                    session.state = "EXECUTE"
-                    session.exec_steps = 0
-                    session.consecutive_tool_errors = 0
-                    session.last_error_sig = ""
-                    session.same_error_count = 0
-                    session.turn_handoffs += 1
-                    handoffs_this_call += 1
-                    escalation_reason = ""
-                    # Preserve Planner's plan message inside working_messages only via session.active_plan (clean system anchor)
-                    continue
-
-                if vname == VIRTUAL_ESCALATE:
-                    esc_reason = str(vargs.get("reason") or "Executor requested planner intervention.").strip()
-                    esc_summary = str(vargs.get("summary") or "").strip()
-                    escalation_reason = "%s%s" % (esc_reason, ("\nExecutor summary: " + esc_summary) if esc_summary else "")
-                    session.state = "PLAN"
-                    session.turn_handoffs += 1
-                    handoffs_this_call += 1
-                    continue
-
-            # Mixed real + virtual calls -> drop virtual call so client executes real read/write tools first
-            if real_calls:
-                if role == "EXECUTE":
-                    session.exec_steps += 1
-                self.store.touch(session)
-                return {
-                    "model": model,
-                    "content": content,
-                    "tool_calls": real_calls,
-                    "finish_reason": "tool_calls",
-                    "usage": total_usage,
-                    "state": session.state,
-                    "model_used": target_model,
-                }
-
-            # Plain text response (no tool calls)
-            if role == "EXECUTE":
-                # Task finished -> return to PLAN for next user message
-                session.state = "PLAN"
-            self.store.touch(session)
-            return {
-                "model": model,
-                "content": content,
-                "tool_calls": [],
-                "finish_reason": finish_reason if finish_reason != "tool_calls" else "stop",
-                "usage": total_usage,
-                "state": session.state,
-                "model_used": target_model,
-            }
+    ) -> dict:
+        async for event in self._run(
+            model, messages, tools, metadata, headers, user, passthrough_params, backend_call, False
+        ):
+            if "result" in event:
+                return event["result"]
+        raise RuntimeError("Missing orchestration result")
 
     async def run_streaming(
         self,
         model: str,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]],
-        metadata: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, Any]],
+        messages: List[dict],
+        tools: Optional[List[dict]],
+        metadata: Optional[dict],
+        headers: Optional[dict],
         user: Optional[str],
-        passthrough_params: Dict[str, Any],
+        passthrough_params: dict,
         backend_call: BackendCaller,
-    ) -> AsyncIterator[Dict[str, Any]]:
-        extra_body = passthrough_params.get("extra_body") if isinstance(passthrough_params.get("extra_body"), dict) else {}
-        session, escalation_reason = self._prepare_session_turn(
-            model=model,
-            messages=messages,
-            tools=tools,
-            metadata=metadata,
-            headers=headers,
-            user=user,
-            extra_body=extra_body,
-        )
-
-        # Plain Q&A (no tools): stream Planner directly
-        if not tools:
-            target_model, req_headers, req_extra = self._role_params(session, "PLAN", headers or {}, extra_body)
-            stream_iter = await backend_call(target_model, copy.deepcopy(messages), [], True, req_headers, req_extra, passthrough_params)
-            last_finish = "stop"
-            total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-            async for raw_chunk in stream_iter:
-                txt, _, f_reason, u = _extract_stream_delta(raw_chunk)
-                if u:
-                    _merge_usage(total_usage, u)
-                if f_reason:
-                    last_finish = f_reason
-                if txt:
-                    yield {
-                        "text": txt,
-                        "tool_use": None,
-                        "is_finished": False,
-                        "finish_reason": "",
-                        "index": 0,
-                        "usage": None,
-                    }
-            session.last_model_used = target_model
-            self.store.touch(session)
-            yield {
-                "text": "",
-                "tool_use": None,
-                "is_finished": True,
-                "finish_reason": last_finish,
-                "index": 0,
-                "usage": total_usage,
-            }
-            return
-
-        total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        working_messages = copy.deepcopy(messages)
-        handoffs_this_call = 0
-        out_tool_index_offset = 0
-        final_finish_reason = "stop"
-
-        while True:
-            force_direct = session.turn_handoffs >= self.config.max_turn_handoffs
-            role = "PLAN" if force_direct else session.state
-            target_model, req_headers, req_extra = self._role_params(session, role, headers or {}, extra_body)
-            role_msgs = prepare_messages_for_role(
-                working_messages,
-                role=role,
-                target_model=target_model,
-                session=session,
-                config=self.config,
-                escalation_reason=escalation_reason,
-                force_direct=force_direct,
-            )
-            role_tools = build_tools_for_role(tools, role=role, config=self.config, force_direct=force_direct)
-
-            stream_iter = await backend_call(target_model, role_msgs, role_tools, True, req_headers, req_extra, passthrough_params)
-
-            # Per-call tool stream tracker keyed by upstream tool_call index
-            tool_states: Dict[int, Dict[str, Any]] = {}
-            emitted_real_tool_indices: set = set()
-            real_index_map: Dict[int, int] = {}
-            saw_finish_reason: Optional[str] = None
-            captured_text_parts: List[str] = []
-
-            async for raw_chunk in stream_iter:
-                txt, tc_deltas, f_reason, u = _extract_stream_delta(raw_chunk)
-                if u:
-                    _merge_usage(total_usage, u)
-                if f_reason:
-                    saw_finish_reason = f_reason
-
-                if txt:
-                    captured_text_parts.append(txt)
-                    yield {
-                        "text": txt,
-                        "tool_use": None,
-                        "is_finished": False,
-                        "finish_reason": "",
-                        "index": 0,
-                        "usage": None,
-                    }
-
-                for td in tc_deltas:
-                    t_idx = int(td.get("index") if td.get("index") is not None else 0)
-                    st = tool_states.setdefault(
-                        t_idx,
-                        {"id": "", "name": "", "args_parts": [], "kind": "pending", "buffered": []},
-                    )
-                    if td.get("id"):
-                        st["id"] = str(td["id"])
-                    fn = td.get("function") if isinstance(td.get("function"), dict) else {}
-                    if fn.get("name"):
-                        st["name"] = str(fn["name"])
-                    arg_frag = fn.get("arguments")
-                    if arg_frag is not None:
-                        st["args_parts"].append(str(arg_frag))
-
-                    if st["kind"] == "pending":
-                        if st["name"]:
-                            if st["name"] in VIRTUAL_TOOL_NAMES:
-                                st["kind"] = "virtual"
-                                st["buffered"].clear()
-                            else:
-                                st["kind"] = "real"
-                                mapped_idx = out_tool_index_offset + len(real_index_map)
-                                real_index_map[t_idx] = mapped_idx
-                                emitted_real_tool_indices.add(t_idx)
-                                # Flush any earlier buffered fragments for this real tool
-                                for prev in st["buffered"]:
-                                    p_fn = prev.get("function") if isinstance(prev.get("function"), dict) else {}
-                                    yield {
-                                        "text": "",
-                                        "tool_use": {
-                                            "id": prev.get("id") or st["id"] or None,
-                                            "type": "function",
-                                            "function": {
-                                                "name": p_fn.get("name"),
-                                                "arguments": p_fn.get("arguments") or "",
-                                            },
-                                            "index": mapped_idx,
-                                        },
-                                        "is_finished": False,
-                                        "finish_reason": "",
-                                        "index": 0,
-                                        "usage": None,
-                                    }
-                                st["buffered"].clear()
-                                yield {
-                                    "text": "",
-                                    "tool_use": {
-                                        "id": td.get("id") or (st["id"] if not emitted_real_tool_indices else None),
-                                        "type": "function",
-                                        "function": {
-                                            "name": fn.get("name"),
-                                            "arguments": arg_frag if arg_frag is not None else "",
-                                        },
-                                        "index": mapped_idx,
-                                    },
-                                    "is_finished": False,
-                                    "finish_reason": "",
-                                    "index": 0,
-                                    "usage": None,
-                                }
-                        else:
-                            st["buffered"].append(td)
-                    elif st["kind"] == "real":
-                        mapped_idx = real_index_map[t_idx]
-                        yield {
-                            "text": "",
-                            "tool_use": {
-                                "id": td.get("id"),
-                                "type": "function",
-                                "function": {
-                                    "name": fn.get("name"),
-                                    "arguments": arg_frag if arg_frag is not None else "",
-                                },
-                                "index": mapped_idx,
-                            },
-                            "is_finished": False,
-                            "finish_reason": "",
-                            "index": 0,
-                            "usage": None,
-                        }
-                    # If kind == "virtual", swallow silently
-
-            session.last_model_used = target_model
-
-            virtual_states = [st for st in tool_states.values() if st["kind"] == "virtual"]
-            real_states = [st for st in tool_states.values() if st["kind"] == "real"]
-            out_tool_index_offset += len(real_states)
-
-            if virtual_states and not real_states and handoffs_this_call < self.config.max_internal_handoffs and not force_direct:
-                v_st = virtual_states[0]
-                vname = v_st["name"]
-                vargs = _parse_json_obj("".join(v_st["args_parts"]))
-
-                if vname == VIRTUAL_EXIT_PLAN:
-                    session.active_plan = str(vargs.get("plan") or "".join(captured_text_parts) or "").strip()
-                    session.stop_conditions = str(vargs.get("stop_conditions") or "").strip()
-                    session.state = "EXECUTE"
-                    session.exec_steps = 0
-                    session.consecutive_tool_errors = 0
-                    session.last_error_sig = ""
-                    session.same_error_count = 0
-                    session.turn_handoffs += 1
-                    handoffs_this_call += 1
-                    escalation_reason = ""
-                    if self.config.emit_handoff_banner:
-                        banner = "\n> [Orchestrator] Plan ready -> handing off to `%s`\n\n" % session.executor_model
-                        yield {
-                            "text": banner,
-                            "tool_use": None,
-                            "is_finished": False,
-                            "finish_reason": "",
-                            "index": 0,
-                            "usage": None,
-                        }
-                    continue
-
-                if vname == VIRTUAL_ESCALATE:
-                    esc_reason = str(vargs.get("reason") or "Executor requested planner intervention.").strip()
-                    esc_summary = str(vargs.get("summary") or "").strip()
-                    escalation_reason = "%s%s" % (esc_reason, ("\nExecutor summary: " + esc_summary) if esc_summary else "")
-                    session.state = "PLAN"
-                    session.turn_handoffs += 1
-                    handoffs_this_call += 1
-                    if self.config.emit_handoff_banner:
-                        banner = "\n> [Orchestrator] Escalating back to `%s` (%s)\n\n" % (
-                            session.planner_model,
-                            esc_reason[:120],
-                        )
-                        yield {
-                            "text": banner,
-                            "tool_use": None,
-                            "is_finished": False,
-                            "finish_reason": "",
-                            "index": 0,
-                            "usage": None,
-                        }
-                    continue
-
-            if real_states:
-                if role == "EXECUTE":
-                    session.exec_steps += 1
-                final_finish_reason = "tool_calls"
+    ) -> AsyncIterator[dict]:
+        async for event in self._run(
+            model, messages, tools, metadata, headers, user, passthrough_params, backend_call, True
+        ):
+            if "result" in event:
+                yield _chunk(final=event["result"])
             else:
-                if role == "EXECUTE":
-                    session.state = "PLAN"
-                final_finish_reason = saw_finish_reason if saw_finish_reason and saw_finish_reason != "tool_calls" else "stop"
-            break
+                yield event
 
-        self.store.touch(session)
+    def _offer(
+        self, s: OrchestratorSession, role: str, direct: bool, client_tools: list, context: ToolHistory
+    ) -> list:
+        if role == "PLAN" and s.cancellation:
+            return []
+        if not client_tools and not s.text_only and not s.server_tools and role == "PLAN":
+            return []
+        if s.server_tools:
+            # A server tool needs an explicit declaration. Client name heuristics do not apply.
+            offered = self.gateway.available(role, direct)
+            offered.extend(build_tools_for_role([], role, self.config, direct=direct))
+        else:
+            offered = build_tools_for_role(client_tools, role, self.config, direct=direct)
+        if role == "PLAN" and not direct and not s.extendible:
+            for tool in offered:
+                if extract_tool_name(tool) == VIRTUAL_EXIT_PLAN:
+                    tool["function"]["parameters"]["properties"].pop("continue_plan", None)
+        if not direct and role != "REVIEW_DUE" and context.clipped and context.restored < 2:
+            offered.append(copy.deepcopy(RECALL_SCHEMA))
+        return offered
+
+    async def _read(self, turn: Invocation, response: Any, stream: bool, usage: dict) -> AsyncIterator[dict]:
+        if not stream:
+            turn.content, turn.calls, turn.finish, counts = _extract_choice_message(response)
+            turn.opaque = reasoning_field(response, False)
+        else:
+            pieces, opaque = [], []
+            counts = None
+            async for chunk in response:
+                text, deltas, end, stats = _extract_stream_delta(chunk)
+                if text:
+                    pieces.append(text)
+                    if not turn.delayed:
+                        yield _chunk(text)
+                value = reasoning_field(chunk, True)
+                if value:
+                    opaque.append(value)
+                _merge_tool_deltas(turn.states, deltas)
+                turn.finish = end or turn.finish
+                counts = stats or counts
+            turn.content = "".join(pieces)
+            turn.opaque = "".join(opaque) or None
+            turn.calls = _assemble(turn.states)
+        _merge_usage(usage, counts)
+
+    def _review(self, s: OrchestratorSession, args: dict, forced: bool) -> None:
+        report = _report(args, required=forced)
+        verified = str(args.get("verified", "")).lower()
+        s.extendible = bool(
+            forced
+            and report
+            and s.clean_segment
+            and s.review_reason.startswith("Scheduled review")
+            and not any(
+                x in verified
+                for x in (
+                    "fail",
+                    "error",
+                    "not run",
+                    "unknown",
+                    "pending",
+                    "none",
+                    "skipped",
+                    "失败",
+                    "错误",
+                    "未通过",
+                    "未验证",
+                    "未执行",
+                    "未运行",
+                    "未检查",
+                    "不确定",
+                )
+            )
+        )
+        if not forced:
+            s.review_reason = "Executor requested a decision."
+        s.report = report or "No valid report received. Inspect tool evidence before continuing."
+        s.state = "PLAN"
+
+    def _next_plan(self, s: OrchestratorSession, args: dict, turn: Invocation) -> str:
+        plan = args.get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            raise SessionConflict("规划模型未提交有效计划，未进入执行阶段。")
+        conditions = str(args.get("stop_conditions") or "").strip()
+        interval = self.config.review_checkpoint_steps
+        if s.extendible and args.get("continue_plan") is True:
+            interval = max(interval, min(self.config.max_review_steps, 2 * (s.review_after or interval)))
+        s.review_after = interval
+        if s.approval_required:
+            turn.content = approval.stage(s, plan.strip(), conditions)
+            turn.calls, turn.finish = [], "stop"
+            return "return"
+        s.start_execution(plan.strip(), conditions)
+        return "switch"
+
+    def _dispatch(
+        self,
+        s: OrchestratorSession,
+        turn: Invocation,
+        offered: list,
+        direct: bool,
+        history: ToolHistory,
+        target: str,
+    ) -> str:
+        """Interpret a complete model turn. No real tool fragments leave before this gate."""
+        role = s.state
+        controls = VIRTUAL_TOOL_NAMES | {RECALL}
+        virtual = [c for c in turn.calls if _tc_name(c) in controls]
+        real = [c for c in turn.calls if _tc_name(c) not in controls]
+        control = _tc_name(virtual[0]) if len(virtual) == 1 else ""
+        args = _tc_args(virtual[0]) if control else {}
+        names = {extract_tool_name(t) for t in offered}
+        entering = control in (VIRTUAL_ENTER_PLAN, LEGACY_ESCALATE)
+        truncated = turn.finish in ("length", "content_filter")
+        if role == "REVIEW_DUE":
+            self._review(s, args if entering and not real and not truncated else {}, forced=True)
+            return "switch"
+        if s.cancellation:
+            if turn.calls or not turn.content.strip():
+                turn.content = "已停止下发新操作，已交给客户端的操作请以客户端状态为准。"
+            turn.calls, turn.finish = [], "stop"
+            s.reset_for_new_user_turn()
+            return "return"
+        if turn.calls and truncated:
+            raise SessionConflict("工具调用被截断，未执行。")
+        if control == RECALL and not real and RECALL in names:
+            if history.restore(args.get("tool_call_id")):
+                return "restore"
+            raise SessionConflict("无法定位需要恢复的工具结果，未重复执行原操作。")
+        if role == "EXECUTE" and entering and not real and not direct:
+            self._review(s, args, forced=False)
+            return "switch"
+        if virtual and (direct or role != "PLAN" or control != VIRTUAL_EXIT_PLAN or control not in names):
+            raise SessionConflict("交接方向错误或同一回复包含冲突操作，未执行。")
+        if real:
+            # A mixed PLAN response may ask for more evidence. Only the reads survive.
+            if not _valid_calls(real, names - controls):
+                raise SessionConflict("工具不在当前阶段的允许范围内，或调用参数不完整，未执行。")
+            historical = {
+                c.get("id")
+                for m in history.messages
+                if m.get("role") == "assistant"
+                for c in m.get("tool_calls") or []
+            }
+            if s.session_id.startswith("tmp_") or any(c["id"] in historical for c in real):
+                _issue_call_ids(real, turn.states)
+            s.pending = {c["id"]: verification_key(c) for c in real}
+            self.replay.remember(s, target, role, real, turn.opaque)
+            turn.calls, turn.finish = real, "tool_calls"
+        elif control == VIRTUAL_EXIT_PLAN:
+            return self._next_plan(s, args, turn)
+        elif turn.finish == "tool_calls" or (not turn.content.strip() and turn.finish == "stop"):
+            raise SessionConflict("模型没有返回可用的回复或工具调用。")
+        elif turn.finish == "stop":
+            if role == "PLAN" and s.awaiting_plan_text:
+                turn.content = approval.stage(s, turn.content, "")
+            else:
+                s.reset_for_new_user_turn()
+        return "return"
+
+    async def _execute_tools(
+        self, s: OrchestratorSession, turn: Invocation, history: ToolHistory, direct: bool, parallel: bool
+    ) -> None:
+        results = []
+        cap = self.config.gateway_parallel_reads if parallel else 1
+        for batch in self.gateway.batches(turn.calls, cap):
+            if s.owner:
+                await self.store.run(self.store.check_owner, s)
+            results.extend(await self.gateway.run_batch(s, batch, direct, self.config.gateway_timeout_sec))
+        history.append(
+            {"role": "assistant", "content": turn.content or None, "tool_calls": turn.calls}, results
+        )
+        if s.state == "EXECUTE":
+            s.review_reason = _review_trigger(s, results, self.config)
+            if s.review_reason:
+                s.state = "REVIEW_DUE"
+        elif s.extendible and detect_tool_result_errors(results)[0]:
+            s.extendible = False
+        s.pending.clear()
+
+    async def _run(
+        self,
+        model: str,
+        messages: List[dict],
+        tools: Optional[List[dict]],
+        metadata: Optional[dict],
+        headers: Optional[dict],
+        user: Optional[str],
+        params: dict,
+        backend_call: BackendCaller,
+        stream: bool,
+    ) -> AsyncIterator[dict]:
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        target = ""
+        cfg = self.config
+        controls = VIRTUAL_TOOL_NAMES | {RECALL}
+        client_tools = [t for t in tools or [] if extract_tool_name(t) not in controls]
+        choice = params.get("tool_choice")
+        if cfg.gateway_only or choice == "none":
+            client_tools = []
+        server_tools = bool(self.gateway and (cfg.gateway_only or not tools) and choice in (None, "auto"))
+        try:
+            if cfg.gateway_only and choice not in (None, "auto", "none"):
+                raise SessionConflict("该入口只使用网关工具，未执行客户端指定的工具。")
+            s = await self.store.run(
+                self._begin,
+                model,
+                messages,
+                metadata,
+                headers,
+                user,
+                params.get("extra_body") or {},
+                bool(client_tools) or server_tools,
+                server_tools,
+            )
+            if s.text_only:
+                client_tools = []
+                s.server_tools = False
+            same_model = (
+                s.planner_model == s.executor_model and cfg.planner_extra_body == cfg.executor_extra_body
+            )
+            direct = same_model and not s.approval_required and not s.cancellation
+            has_tools = bool(client_tools) or s.server_tools
+            history = ToolHistory(messages, cfg, enabled=has_tools and not direct, evidence=self.evidence)
+            task_id = s.task_id
+            handoffs = gateway_calls = 0
+            while True:
+                if not has_tools and not s.text_only and s.state == "EXECUTE":
+                    s.state = "REVIEW_DUE"
+                    s.review_reason = "Client tools unavailable. Report current progress only."
+                role = s.state
+                if role == "PAUSED":
+                    raise SessionConflict("任务已暂停，请发送新指令重新核对进度。")
+                if s.cancellation and role == "PLAN" and not s.review_reason:
+                    turn = Invocation(content="已取消，未下发新的执行操作。", delayed=True)
+                    s.reset_for_new_user_turn()
+                    await self.store.run(self.store.touch, s)
+                    break
+
+                offered = self._offer(s, role, direct, client_tools, history)
+                target, h, extra, options = self._request(s, role, offered, params)
+                prepared = prepare_messages_for_role(
+                    history.messages, role, target, s, cfg, direct=direct, history_prepared=True
+                )
+                if offered:
+                    prepared = model_view(prepared, s, target, role, cfg, self.replay)
+                turn = Invocation(
+                    delayed=s.server_tools
+                    or role == "REVIEW_DUE"
+                    or (role == "PLAN" and (s.approval_required or s.cancellation))
+                )
+                response = await backend_call(target, prepared, offered, stream, h, extra, options)
+                async for part in self._read(turn, response, stream, usage):
+                    yield part
+
+                s.last_model_used = target
+                if role == "EXECUTE":
+                    s.exec_steps += 1
+                try:
+                    action = self._dispatch(s, turn, offered, direct, history, target)
+                    if action == "restore":
+                        continue
+                    if s.server_tools and action == "return" and turn.calls:
+                        gateway_calls += len(turn.calls)
+                        if gateway_calls > cfg.max_gateway_calls:
+                            raise SessionConflict("达到本次请求的网关工具调用上限，未继续操作。")
+                        await self._execute_tools(
+                            s, turn, history, direct, params.get("parallel_tool_calls") is not False
+                        )
+                        continue
+                    if action == "switch":
+                        if handoffs >= cfg.max_internal_handoffs or s.turn_handoffs >= cfg.max_turn_handoffs:
+                            raise SessionConflict("已达到交接次数上限，保留当前计划和进度，请确认下一步。")
+                        handoffs += 1
+                        s.turn_handoffs += 1
+                        await self.store.run(self.store.touch, s)
+                        if stream and cfg.emit_handoff_banner:
+                            next_model = s.executor_model if s.state == "EXECUTE" else s.planner_model
+                            yield _chunk(f"\n> [Orchestrator] handing off to `{next_model}`\n\n")
+                        continue
+                except SessionConflict as error:
+                    s.state = "PAUSED"
+                    s.pending.clear()
+                    s.review_reason = str(error)
+                    turn = Invocation(content="编排已暂停。" + str(error), delayed=True)
+                s.retry_ids.clear()
+                await self.store.run(self.store.touch, s)
+                break
+            if s.task_id != task_id:
+                self.replay.discard(task_id)
+            state = s.state
+        except SessionConflict as error:
+            state = "PAUSED"
+            turn = Invocation(content="编排已暂停。" + str(error), delayed=True)
+
+        if stream:
+            if turn.delayed and turn.content:
+                yield _chunk(turn.content)
+            for tool in _tool_chunks(turn.calls, turn.states):
+                yield _chunk(tool=tool)
         yield {
-            "text": "",
-            "tool_use": None,
-            "is_finished": True,
-            "finish_reason": final_finish_reason,
-            "index": 0,
-            "usage": total_usage,
+            "result": {
+                "model": model,
+                "content": turn.content,
+                "tool_calls": turn.calls,
+                "finish_reason": turn.finish,
+                "usage": usage,
+                "state": state,
+                "model_used": target,
+            }
         }
